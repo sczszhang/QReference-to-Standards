@@ -2,41 +2,12 @@ import re
 from html.parser import HTMLParser
 from typing import List, Dict, Any, Tuple, Union
 
+from app.services.rule_engine import normalize_text as _rule_normalize
+from app.services.rule_engine import lines_from_ocr_blocks, segment_paragraphs, split_clauses
+
 
 def normalize_ocr_text(text: str) -> str:
-    """Post-process OCR text to fix common EasyOCR recognition errors.
-
-    EasyOCR on Chinese technical docs often outputs full-width CJK glyphs
-    for what should be half-width symbols in numeric/technical contexts.
-    """
-    # Full-width colon between digits → half-width  (1：500 → 1:500)
-    text = re.sub(r'(\d)：(?=\d)', r'\1:', text)
-    # full-width colon following a digit+unit pattern
-    text = re.sub(r'(m|km|cm|mm|%)：(?=\d)', r'\1:', text, flags=re.I)
-    # full-width colon after a standard code prefix
-    text = re.sub(r'([GT])：', r'\1:', text)
-
-    # Full-width dot between digits → half-width  (1．1 → 1.1)
-    text = re.sub(r'(\d)．(\d)', r'\1.\2', text)
-
-    # Full-width percent → half-width
-    text = text.replace('％', '%')
-
-    # Full-width space → half-width space
-    text = text.replace('　', ' ')
-
-    # Full-width comma preceding alphanumeric → half-width
-    text = re.sub(r'，(?=[a-zA-Z0-9])', r', ', text)
-    text = re.sub(r'(?<=[a-zA-Z0-9])，', r',', text)
-
-    # Full-width parentheses containing alphanumeric → half-width
-    # e.g. （GB/T 7929-2017）→ (GB/T 7929-2017)
-    text = re.sub(r'（([^）]*[a-zA-Z0-9][^）]*)）', r'(\1)', text)
-
-    # Multiple consecutive spaces → single space
-    text = re.sub(r' {2,}', ' ', text)
-
-    return text
+    return _rule_normalize(text)
 
 
 def html_table_to_markdown(html: str) -> str | None:
@@ -264,7 +235,8 @@ def split_clauses(paragraphs: List[str]) -> List[Dict[str, Any]]:
 
 def process_page_blocks(blocks: List[Dict[str, Any]], page_number: int) -> List[Dict[str, Any]]:
     """处理一页 OCR 结果，返回条款列表"""
-    paragraphs = merge_paragraphs(blocks)
+    lines = lines_from_ocr_blocks(blocks)
+    paragraphs = segment_paragraphs(lines)
     paragraphs = [normalize_ocr_text(p) for p in paragraphs]
     clauses = split_clauses(paragraphs)
     for c in clauses:
