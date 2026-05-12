@@ -154,16 +154,23 @@ def _join_lines(lines: List[LineInfo]) -> str:
 
 
 def lines_from_ocr_blocks(blocks: List[Dict]) -> List[LineInfo]:
-    """Convert OCR text_blocks to list of LineInfo, sorted by y then x."""
+    """Convert OCR text_blocks to list of LineInfo, sorted by y then x.
+
+    Accepts both flat [x1, y1, x2, y2] and point-list [[x1, y1], ...] bbox.
+    """
     lines = []
     for b in blocks:
         bbox = b.get("bbox", [0, 0, 0, 0])
-        y_center = (bbox[1] + bbox[3]) / 2
+        if bbox and isinstance(bbox[0], (list, tuple)):
+            x1, y1 = bbox[0]
+            x2, y2 = bbox[2]
+        else:
+            x1, y1, x2, y2 = bbox
         line = LineInfo(
             text=b.get("text", ""),
-            y=y_center,
-            x_start=bbox[0],
-            x_end=bbox[2],
+            y=(y1 + y2) / 2,
+            x_start=x1,
+            x_end=x2,
         )
         lines.append(line)
     lines.sort(key=lambda l: (l.y, l.x_start))

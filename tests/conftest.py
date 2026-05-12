@@ -16,7 +16,6 @@ from sqlalchemy import text
 
 # Mock heavy external packages that aren't installed
 sys.modules["fitz"] = MagicMock()
-sys.modules["paddleocr"] = MagicMock()
 sys.modules["sentence_transformers"] = MagicMock()
 
 
@@ -77,28 +76,31 @@ def client() -> Generator:
     """FastAPI TestClient with mocked heavy dependencies."""
     from app.services import ocr_service, vector_service
 
-    with patch.object(ocr_service, "easyocr") as mock_easyocr:
-        mock_reader = MagicMock()
-        mock_reader.readtext.return_value = []
-        mock_easyocr.Reader.return_value = mock_reader
+    with patch.object(ocr_service, "start_paddle_worker") as mock_start:
+        with patch.object(ocr_service, "_call_paddle") as mock_call:
+            mock_call.return_value = {
+                "page_number": 1,
+                "text_blocks": [],
+                "layout_regions": [],
+                "error": None,
+            }
 
-        with patch.object(vector_service, "SentenceTransformer") as mock_st:
-            mock_vec = MagicMock()
-            mock_vec.tolist.return_value = [0.1] * 768
-            mock_st_instance = MagicMock()
-            mock_st_instance.encode.return_value = mock_vec
-            mock_st.return_value = mock_st_instance
+            with patch.object(vector_service, "SentenceTransformer") as mock_st:
+                mock_vec = MagicMock()
+                mock_vec.tolist.return_value = [0.1] * 768
+                mock_st_instance = MagicMock()
+                mock_st_instance.encode.return_value = mock_vec
+                mock_st.return_value = mock_st_instance
 
-            from app.main import app
+                from app.main import app
 
-            # Re-initialize DB (startup event already ran, but engine was patched after)
-            from app.database import init_db
-            init_db()
-            _clear_tables()
+                from app.database import init_db
+                init_db()
+                _clear_tables()
 
-            from fastapi.testclient import TestClient
-            with TestClient(app) as c:
-                yield c
+                from fastapi.testclient import TestClient
+                with TestClient(app) as c:
+                    yield c
 
 
 # ── Auth / data helpers ──
