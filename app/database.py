@@ -159,6 +159,28 @@ def _ensure_columns():
         finally:
             conn.close()
 
+    # ── clauses: new OCR redesign fields ──
+    inspector = inspect(engine)
+    clauses_cols = [col["name"] for col in inspector.get_columns("clauses")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("standard_code", "VARCHAR(50)"),
+            ("chapter_title", "VARCHAR(200)"),
+            ("clause_title", "VARCHAR(200)"),
+            ("clause_type", "VARCHAR(20) DEFAULT 'normal'"),
+            ("mandatory_type", "VARCHAR(15)"),
+            ("keywords", "TEXT"),
+            ("auto_keywords", "TEXT"),
+        ]:
+            if col_name not in clauses_cols:
+                conn.execute(sa_text(
+                    f"ALTER TABLE clauses ADD COLUMN {col_name} {col_def}"
+                ))
+            conn.commit()
+    finally:
+        conn.close()
+
     # ── documents: file_hash, pages_total, pages_processed ──
     doc_cols = [col["name"] for col in inspector.get_columns("documents")]
     conn = get_connection()
