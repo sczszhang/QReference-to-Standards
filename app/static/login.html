@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>测绘规范知识库</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="login-page">
+  <div class="login-container fade-in">
+    <div class="login-brand">
+      <div class="brand-icon"></div>
+      <h1>测绘规范知识库</h1>
+      <p>Surveying Standards Knowledge Base</p>
+    </div>
+
+    <div id="login-form">
+      <div class="form-group">
+        <label>用户名</label>
+        <input type="text" id="login-username" placeholder="输入用户名" autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label>密码</label>
+        <input type="password" id="login-password" placeholder="输入密码" autocomplete="current-password">
+      </div>
+      <button class="btn btn-primary" id="login-btn" style="width:100%">登 录</button>
+      <div class="form-footer">
+        还没有账号？<a id="show-register">立即注册</a>
+      </div>
+    </div>
+
+    <div id="register-form" style="display:none">
+      <div class="form-group">
+        <label>用户名</label>
+        <input type="text" id="reg-username" placeholder="设置用户名" autocomplete="off">
+      </div>
+      <div class="form-group">
+        <label>密码</label>
+        <input type="password" id="reg-password" placeholder="设置密码" autocomplete="new-password">
+      </div>
+      <button class="btn btn-primary" id="register-btn" style="width:100%">注 册</button>
+      <div class="form-footer">
+        已有账号？<a id="show-login">返回登录</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/js/app.js"></script>
+  <script>initLoginPage();</script>
+</body>
+</html>

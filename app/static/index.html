@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>测绘规范知识库</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-brand">
+      <div class="brand-icon"></div>
+      <span>测绘规范知识库</span>
+    </div>
+    <div class="header-actions">
+      <a href="javascript:void(0)" id="catalog-link">规范清单</a>
+      <a href="/static/admin.html" id="admin-link" style="display:none">规范管理</a>
+      <span class="header-user"><span id="user-name"></span></span>
+      <button class="btn btn-ghost btn-sm" onclick="logout()">退出</button>
+    </div>
+  </header>
+
+  <div class="main-container">
+    <!-- Search Section -->
+    <div class="search-section">
+      <div class="search-label">知识检索</div>
+      <div class="search-box">
+        <input type="text" id="search-input" placeholder="输入问题，如：1:500地形图的高程精度要求">
+        <button class="btn btn-primary" id="search-btn" style="width:auto;padding:14px 32px">搜索</button>
+      </div>
+      <div class="search-hint">支持自然语言搜索 · 例：1:500地形图高程精度、管线测量规范要求</div>
+    </div>
+
+    <!-- Catalog Section -->
+    <div class="catalog-section" id="catalog-section" style="display:none">
+      <h3>规范清单目录</h3>
+      <div id="catalog-content"><p style="color:var(--text-muted);font-size:14px">加载中...</p></div>
+    </div>
+
+    <!-- Results -->
+    <div class="results-layout" id="results-layout">
+      <div class="results-panel" id="results-panel">
+        <div class="results-list" id="results">
+          <div class="empty-state">
+            <div class="empty-icon"></div>
+            <p>输入问题开始搜索</p>
+            <p class="empty-sub">系统将自动检索规范数据库中相关的条款</p>
+          </div>
+        </div>
+        <div class="summary-panel" id="summary-panel" style="margin-top:16px">
+          <h3>AI 总结要点</h3>
+          <button class="summary-btn" id="summary-btn" style="display:none">AI 总结要点</button>
+          <div class="summary-content" id="summary-content"></div>
+        </div>
+      </div>
+
+      <div class="preview-panel" id="preview-panel" style="display:none">
+        <div class="preview-header">
+          <div>
+            <div class="preview-doc-title" id="preview-doc-title"></div>
+            <div class="preview-page-info" id="preview-page-info"></div>
+          </div>
+          <div class="preview-controls">
+            <button class="preview-nav-btn" id="preview-prev" title="上一页">‹</button>
+            <button class="preview-nav-btn" id="preview-next" title="下一页">›</button>
+            <button class="preview-close" id="preview-close" title="关闭">✕</button>
+          </div>
+        </div>
+        <div class="preview-image-container" id="preview-image-container">
+          <div class="preview-annot-layer" id="preview-annot-layer">
+            <img id="preview-image" class="preview-image" alt="PDF 页面预览">
+          </div>
+        </div>
+        <div class="preview-footer">
+          <span class="preview-footer-label">跳转到</span>
+          <input type="number" class="preview-page-input" id="preview-page-input" value="1" min="1">
+          <span class="preview-footer-label" id="preview-total-pages">/ 0</span>
+          <button class="preview-go-btn" id="preview-go-btn">跳转</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script src="/static/js/app.js"></script>
+  <script>initSearchPage();</script>
+</body>
+</html>

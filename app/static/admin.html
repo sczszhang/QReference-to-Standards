@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>测绘规范知识库 - 管理后台</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-brand">
+      <div class="brand-icon"></div>
+      <span>管理后台</span>
+    </div>
+    <div class="header-actions">
+      <a href="/static/index.html">返回搜索</a>
+      <span class="header-user"><span id="user-name"></span></span>
+      <button class="btn btn-ghost btn-sm" onclick="logout()">退出</button>
+    </div>
+  </header>
+
+  <div class="main-container">
+    <div class="admin-layout">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <nav class="sidebar-nav">
+          <button class="active" data-tab="documents">
+            <span class="nav-icon">&#x1F4C4;</span>
+            文档管理
+          </button>
+          <button data-tab="users">
+            <span class="nav-icon">&#x1F465;</span>
+            人员管理
+          </button>
+          <button data-tab="feedback">
+            <span class="nav-icon">&#x1F4DD;</span>
+            反馈管理
+          </button>
+        </nav>
+      </aside>
+
+      <!-- Content -->
+      <div class="admin-content">
+        <!-- Documents Tab -->
+        <div class="tab-content active" id="tab-documents">
+          <div class="admin-header">
+            <h3>规范文档管理</h3>
+          </div>
+
+          <!-- Upload Form -->
+          <form class="upload-form" id="upload-form" style="margin-bottom:24px">
+            <h3>上传新规范</h3>
+            <div class="form-row">
+              <div class="form-group">
+                <label>规范名称 *</label>
+                <input type="text" name="title" required placeholder="如：1:500 1:1000 1:2000地形图图式">
+              </div>
+              <div class="form-group">
+                <label>规范编号</label>
+                <input type="text" name="code" placeholder="如：GB/T 7929-2017">
+              </div>
+            </div>
+            <div class="form-group">
+              <label>描述</label>
+              <input type="text" name="description" placeholder="规范内容简介（可选）">
+            </div>
+            <div class="form-group">
+              <label>PDF 文件 *</label>
+              <input type="file" name="file" accept=".pdf" required>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:auto">上传并处理</button>
+            <span style="font-size:12px;color:var(--text-muted);margin-left:12px">上传后自动进行 OCR 识别和向量索引</span>
+          </form>
+
+          <!-- Batch Upload -->
+          <div class="upload-form">
+            <h3>批量上传</h3>
+            <div class="batch-upload-area" id="batch-upload-area">
+              <div class="batch-icon">&#x1F4C1;</div>
+              <p>拖拽 PDF 文件到此处，或点击选择</p>
+              <p class="batch-sub">支持同时选择多个 PDF 文件</p>
+            </div>
+            <input type="file" id="batch-file-input" accept=".pdf" multiple style="display:none">
+            <div class="batch-results" id="batch-results"></div>
+            <button class="btn btn-primary" id="batch-upload-btn" style="width:auto;margin-top:16px;display:none">开始上传</button>
+          </div>
+
+          <!-- Document Table -->
+          <div style="margin-top:28px">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>规范名称</th>
+                  <th>规范编号</th>
+                  <th>页数</th>
+                  <th>状态 / 进度</th>
+                  <th>上传时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="doc-table-body">
+                <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Users Tab -->
+        <div class="tab-content" id="tab-users">
+          <div class="admin-header">
+            <h3>人员管理</h3>
+          </div>
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>角色</th>
+                <th>注册时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="user-table-body">
+              <tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Feedback Tab -->
+        <div class="tab-content" id="tab-feedback">
+          <div class="admin-header">
+            <h3>反馈管理</h3>
+            <div style="display:flex;gap:8px">
+              <select id="feedback-status-filter" style="padding:6px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px">
+                <option value="">全部状态</option>
+                <option value="pending">待确认</option>
+                <option value="confirmed">已确认</option>
+                <option value="completed">已完成</option>
+                <option value="rejected">已驳回</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Feedback detail view (hidden by default) -->
+          <div id="feedback-detail" style="display:none;margin-bottom:24px">
+            <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+              <button class="btn btn-ghost btn-sm" id="feedback-back">← 返回列表</button>
+              <span style="font-size:14px;font-weight:600;color:var(--text-primary)" id="feedback-detail-title">反馈详情</span>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+              <div class="upload-form" style="margin-bottom:0">
+                <h3>反馈信息</h3>
+                <div style="font-size:13px;color:var(--text-secondary);line-height:1.8">
+                  <p><strong>提交用户：</strong><span id="fd-username"></span></p>
+                  <p><strong>文档：</strong><span id="fd-document"></span></p>
+                  <p><strong>页码：</strong><span id="fd-page"></span></p>
+                  <p><strong>状态：</strong><span id="fd-status"></span></p>
+                  <p><strong>提交时间：</strong><span id="fd-time"></span></p>
+                  <p style="margin-top:12px"><strong>错误描述：</strong></p>
+                  <p id="fd-description" style="background:var(--bg);padding:12px;border-radius:6px;margin-top:4px"></p>
+                  <p style="margin-top:12px"><strong>建议修正：</strong></p>
+                  <p id="fd-correction" style="background:var(--bg);padding:12px;border-radius:6px;margin-top:4px"></p>
+                </div>
+              </div>
+              <div class="upload-form" style="margin-bottom:0">
+                <h3>条文内容</h3>
+                <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">当前条文内容（可编辑）</div>
+                <textarea id="fd-clause-content" style="width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical"></textarea>
+                <div class="form-group" style="margin-top:12px">
+                  <label>管理员备注</label>
+                  <textarea id="fd-admin-note" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical;min-height:60px"></textarea>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:16px">
+                  <button class="btn btn-primary btn-sm" id="fd-btn-confirm" style="background:var(--info)">确认反馈</button>
+                  <button class="btn btn-primary btn-sm" id="fd-btn-complete">修改并完成</button>
+                  <button class="btn btn-ghost btn-sm" id="fd-btn-reject" style="color:var(--danger);border-color:var(--danger)">驳回</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <table class="doc-table" id="feedback-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>用户</th>
+                <th>文档</th>
+                <th>页码</th>
+                <th>描述</th>
+                <th>状态</th>
+                <th>时间</th>
+              </tr>
+            </thead>
+            <tbody id="feedback-table-body">
+              <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/js/app.js"></script>
+  <script>initAdminPage();</script>
+</body>
+</html>

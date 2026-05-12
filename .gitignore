@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+knowledge-base/
+
+# Claude Code
+.claude/
+
+# Superpowers
+.superpowers/
+
+# IDE
+.vscode/
+
+# Logs
+*.log
+
+# Data (generated)
+data/page_images/
+data/uploads/
+qreference.db
+
+# OS
+Thumbs.db
+.DS_Store

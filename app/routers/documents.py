@@ -1,0 +1,487 @@
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi.responses import Response
+from pathlib import Path
+from sqlalchemy import text
+from app.config import UPLOAD_DIR, PAGE_IMAGES_DIR
+from app.database import get_connection
+from app.routers.dependencies import get_current_user, optional_user, require_admin
+from app.schemas.schemas import DocumentResponse, DocumentListResponse
+from app.services.ocr_service import ocr_pdf, analyze_layout, crop_figure, extract_caption
+from app.services.text_processor import process_page_blocks, process_page_blocks_markdown
+from app.services.vector_service import embed_texts, batch_insert_vectors
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/documents", tags=["documents"])
+
+# Pattern for Chinese standard codes: e.g. GB/T 7929-2017, CJJ 8-2011, CH/T 2008-2005
+_CODE_PATTERN = re.compile(r"^[A-Z]{1,6}(/[A-Z]{1,6})?\s*\d+(\.\d+)*-\d{4}$")
+
+
+def _set_status(doc_id: int, status: str, pages_total: int = 0, pages_processed: int = 0):
+    """Update document status and progress."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            text("UPDATE documents SET status = :status, pages_total = :pages_total, pages_processed = :pages_processed WHERE id = :id"),
+            {"status": status, "id": doc_id, "pages_total": pages_total, "pages_processed": pages_processed}
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _doc_from_row(row):
+    return DocumentResponse(
+        id=row.id,
+        title=row.title,
+        code=row.code,
+        description=row.description,
+        filename=row.filename,
+        page_count=row.page_count,
+        pages_total=getattr(row, "pages_total", 0),
+        pages_processed=getattr(row, "pages_processed", 0),
+        status=row.status,
+        created_at=str(row.created_at) if row.created_at else ""
+    )
+
+
+def process_document(doc_id: int, file_path: str):
+    """后台处理文档：OCR → 文本后处理 → 向量化 → 入库。
+
+    The flow is split so that DB write failures don't lose OCR work,
+    and vectorization failures don't prevent the document from being usable.
+    """
+    _set_status(doc_id, "processing")
+
+    # Clean up clauses, figures, and vectors from any previous run (retry safety)
+    conn = get_connection()
+    try:
+        clause_ids = [r.id for r in conn.execute(
+            text("SELECT id FROM clauses WHERE doc_id = :id"), {"id": doc_id}
+        ).fetchall()]
+        if clause_ids:
+            placeholders = ", ".join(f":id_{i}" for i in range(len(clause_ids)))
+            conn.execute(
+                text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
+                {f"id_{i}": cid for i, cid in enumerate(clause_ids)}
+            )
+        conn.execute(text("DELETE FROM clauses WHERE doc_id = :id"), {"id": doc_id})
+        conn.execute(text("DELETE FROM figures WHERE doc_id = :id"), {"id": doc_id})
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Remove existing figure image directory
+    fig_cleanup_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+    if fig_cleanup_dir.exists():
+        shutil.rmtree(fig_cleanup_dir, ignore_errors=True)
+
+    try:
+        # First pass: count pages quickly with PyMuPDF (no OCR) so we can show progress
+        try:
+            import fitz
+            pdf_doc = fitz.open(file_path)
+            total_pages = len(pdf_doc)
+            pdf_doc.close()
+        except Exception:
+            total_pages = 0
+        _set_status(doc_id, "processing", pages_total=total_pages)
+
+        # Convert PDF to images page-by-page, OCR, insert, update progress
+        from app.services.ocr_service import pdf_to_images, ocr_page
+        images = pdf_to_images(file_path)
+
+        conn = get_connection()
+        try:
+            all_clause_ids = []
+            all_contents = []
+
+            # Pre-create page image directory
+            page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
+            page_img_dir.mkdir(parents=True, exist_ok=True)
+
+            for page_idx, img in enumerate(images):
+                page_num = page_idx + 1
+
+                # Save page image for preview
+                img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
+
+                # ── Layout analysis (figure/table/equation detection) ──
+                layout_regions = []
+                figure_regions = []
+                try:
+                    layout_regions = analyze_layout(img)
+                    figure_regions = [
+                        r for r in layout_regions
+                        if r["type"] in ("figure", "table", "equation")
+                    ]
+                except Exception as e:
+                    logger.error("Layout analysis failed on page %d of doc %d: %s", page_num, doc_id, e)
+
+                # ── Process detected figures ──
+                page_figure_ids = {}
+                if figure_regions:
+                    fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+                    fig_save_dir.mkdir(parents=True, exist_ok=True)
+
+                    for fig_idx, fig in enumerate(figure_regions):
+                        try:
+                            caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
+                            fig["caption"] = caption
+                            fig_img = crop_figure(img, fig["bbox"])
+
+                            result = conn.execute(
+                                text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type, image_path) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type, :image_path)"),
+                                {
+                                    "doc_id": doc_id,
+                                    "page_number": page_num,
+                                    "bbox_json": json.dumps(fig["bbox"]),
+                                    "caption": caption,
+                                    "figure_type": fig["type"],
+                                    "image_path": "",
+                                }
+                            )
+                            fig_db_id = result.lastrowid
+                            page_figure_ids[fig_idx] = fig_db_id
+
+                            # Save cropped image named by DB id
+                            fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
+                            fig_img.save(str(fig_image_path), "JPEG", quality=85)
+
+                            # Update image_path in DB
+                            conn.execute(
+                                text("UPDATE figures SET image_path = :path WHERE id = :id"),
+                                {"path": str(fig_image_path), "id": fig_db_id}
+                            )
+                            conn.commit()
+                        except Exception as e:
+                            logger.error("Failed to process figure on page %d of doc %d: %s", page_num, doc_id, e)
+                            continue
+
+                try:
+                    blocks = ocr_page(img)
+                except Exception as e:
+                    logger.error("OCR failed on page %d of doc %d: %s", page_num, doc_id, e)
+                    continue
+
+                if not blocks:
+                    conn.execute(
+                        text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
+                        {"processed": page_num, "id": doc_id}
+                    )
+                    conn.commit()
+                    continue
+
+                # Try markdown assembly with figures; fall back to plain text
+                try:
+                    clauses = process_page_blocks_markdown(blocks, figure_regions, page_figure_ids, page_num)
+                except Exception as e:
+                    logger.warning("Markdown assembly failed on page %d of doc %d: %s. Falling back to plain text.", page_num, doc_id, e)
+                    clauses = process_page_blocks(blocks, page_num)
+                for clause in clauses:
+                    result = conn.execute(
+                        text("INSERT INTO clauses (doc_id, clause_number, title, section_path, content, page_number) VALUES (:doc_id, :number, :title, :section_path, :content, :page)"),
+                        {"doc_id": doc_id, "number": clause.get("number", ""), "title": clause.get("title", ""), "section_path": clause.get("section_path", ""), "content": clause["content"], "page": clause.get("page_number")}
+                    )
+                    all_clause_ids.append(result.lastrowid)
+                    all_contents.append(clause["content"])
+
+                # Update progress after each page
+                conn.execute(
+                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
+                    {"processed": page_num, "id": doc_id}
+                )
+                conn.commit()
+
+            conn.execute(
+                text("UPDATE documents SET page_count = :count WHERE id = :id"),
+                {"count": total_pages, "id": doc_id}
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Vectorization — outside the clause transaction so failures don't roll back clauses
+        try:
+            if all_contents:
+                vectors = embed_texts(all_contents)
+                batch_insert_vectors(all_clause_ids, vectors)
+        except Exception as e:
+            logger.error("Vector embedding failed for doc %d: %s. Clauses are in DB.", doc_id, e)
+
+        _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
+    except Exception:
+        logger.exception("Fatal error processing doc %d", doc_id)
+        _set_status(doc_id, "failed")
+
+
+def check_duplicate(title: str, code: str, file_hash: str) -> dict | None:
+    """Check if a document with the same title, code, or file_hash already exists.
+    Returns a dict describing the conflict, or None."""
+    conn = get_connection()
+    try:
+        if file_hash:
+            row = conn.execute(
+                text("SELECT id, title FROM documents WHERE file_hash = :hash"),
+                {"hash": file_hash}
+            ).fetchone()
+            if row:
+                return {"field": "file", "message": f"文件内容已存在 (文档: {row.title})"}
+        if code:
+            row = conn.execute(
+                text("SELECT id, title FROM documents WHERE code = :code"),
+                {"code": code}
+            ).fetchone()
+            if row:
+                return {"field": "code", "message": f"规范编号已存在 (文档: {row.title})"}
+        row = conn.execute(
+            text("SELECT id, code FROM documents WHERE title = :title"),
+            {"title": title}
+        ).fetchone()
+        if row:
+            return {"field": "title", "message": f"规范名称已存在 (编号: {row.code or 'N/A'})"}
+    finally:
+        conn.close()
+    return None
+
+
+@router.post("/upload", response_model=DocumentResponse)
+async def upload_document(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    title: str = Form(...),
+    code: str = Form(""),
+    description: str = Form(""),
+    user: dict = Depends(require_admin)
+):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    if code and not _CODE_PATTERN.match(code):
+        raise HTTPException(status_code=400, detail="规范编号格式不正确，示例：GB/T 7929-2017")
+
+    # Check duplicate before saving
+    content = await file.read()
+    file_hash = hashlib.sha256(content).hexdigest()
+    dup = check_duplicate(title, code, file_hash)
+    if dup:
+        raise HTTPException(status_code=409, detail=dup["message"])
+
+    # 保存文件
+    filename = f"{uuid.uuid4().hex}_{file.filename}"
+    file_path = os.path.join(str(UPLOAD_DIR), filename)
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    conn = get_connection()
+    result = conn.execute(
+        text("INSERT INTO documents (title, code, description, filename, file_path, file_hash) VALUES (:title, :code, :description, :filename, :file_path, :file_hash)"),
+        {"title": title, "code": code, "description": description, "filename": filename, "file_path": file_path, "file_hash": file_hash}
+    )
+    doc_id = result.lastrowid
+    conn.commit()
+    conn.close()
+
+    # 后台启动 OCR 处理
+    background_tasks.add_task(process_document, doc_id, file_path)
+
+    return DocumentResponse(
+        id=doc_id,
+        title=title,
+        code=code,
+        description=description,
+        filename=filename,
+        page_count=0,
+        status="pending",
+        created_at=""
+    )
+
+
+@router.post("/upload/batch")
+async def upload_documents_batch(
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    user: dict = Depends(require_admin)
+):
+    """批量上传多个 PDF 文件。每个文件的标题使用文件名（去掉 .pdf 后缀）。"""
+    results = []
+    for file in files:
+        if not file.filename or not file.filename.lower().endswith(".pdf"):
+            results.append({"filename": file.filename, "status": "error", "detail": "Only PDF files are supported"})
+            continue
+        content = await file.read()
+        file_hash = hashlib.sha256(content).hexdigest()
+        title = os.path.splitext(file.filename)[0]
+
+        dup = check_duplicate(title, "", file_hash)
+        if dup:
+            results.append({"filename": file.filename, "status": "skipped", "detail": dup["message"]})
+            continue
+
+        filename = f"{uuid.uuid4().hex}_{file.filename}"
+        file_path = os.path.join(str(UPLOAD_DIR), filename)
+        with open(file_path, "wb") as f:
+            f.write(content)
+
+        conn = get_connection()
+        result = conn.execute(
+            text("INSERT INTO documents (title, filename, file_path, file_hash) VALUES (:title, :filename, :file_path, :file_hash)"),
+            {"title": title, "filename": filename, "file_path": file_path, "file_hash": file_hash}
+        )
+        doc_id = result.lastrowid
+        conn.commit()
+        conn.close()
+
+        background_tasks.add_task(process_document, doc_id, file_path)
+        results.append({"filename": file.filename, "status": "uploaded", "doc_id": doc_id})
+
+    return {"results": results}
+
+
+@router.get("", response_model=DocumentListResponse)
+def list_documents(user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    rows = conn.execute(
+        text("SELECT * FROM documents ORDER BY created_at DESC")
+    ).fetchall()
+    conn.close()
+    return DocumentListResponse(
+        documents=[_doc_from_row(row) for row in rows],
+        total=len(rows)
+    )
+
+
+@router.get("/{doc_id}", response_model=DocumentResponse)
+def get_document(doc_id: int, user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    row = conn.execute(
+        text("SELECT * FROM documents WHERE id = :id"),
+        {"id": doc_id}
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return _doc_from_row(row)
+
+
+@router.get("/{doc_id}/status")
+def get_document_status(doc_id: int, user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    row = conn.execute(
+        text("SELECT id, status, page_count, pages_total, pages_processed FROM documents WHERE id = :id"),
+        {"id": doc_id}
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {
+        "id": row.id,
+        "status": row.status,
+        "page_count": row.page_count,
+        "pages_total": row.pages_total,
+        "pages_processed": row.pages_processed
+    }
+
+
+@router.get("/{doc_id}/page/{page_num}")
+def get_page_image(doc_id: int, page_num: int, user: dict = Depends(optional_user)):
+    """Return a specific PDF page as a JPEG image."""
+    img_path = PAGE_IMAGES_DIR / str(doc_id) / f"{page_num}.jpg"
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Page image not found")
+    data = img_path.read_bytes()
+    return Response(content=data, media_type="image/jpeg")
+
+
+@router.get("/{doc_id}/figure/{figure_id}")
+def get_figure_image(doc_id: int, figure_id: int, user: dict = Depends(optional_user)):
+    """Return a cropped figure image by figure ID."""
+    conn = get_connection()
+    row = conn.execute(
+        text("SELECT image_path FROM figures WHERE id = :id AND doc_id = :doc_id"),
+        {"id": figure_id, "doc_id": doc_id}
+    ).fetchone()
+    conn.close()
+    if not row or not row.image_path:
+        raise HTTPException(status_code=404, detail="Figure not found")
+    img_path = Path(row.image_path)
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Figure image file not found")
+    data = img_path.read_bytes()
+    return Response(content=data, media_type="image/jpeg")
+
+
+@router.post("/{doc_id}/reprocess")
+def reprocess_document(doc_id: int, background_tasks: BackgroundTasks, user: dict = Depends(require_admin)):
+    """重新处理文档（OCR + 布局分析 + 向量化），用于修复或更新处理结果。"""
+    conn = get_connection()
+    row = conn.execute(
+        text("SELECT id, file_path FROM documents WHERE id = :id"),
+        {"id": doc_id}
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if not row.file_path or not os.path.exists(row.file_path):
+        raise HTTPException(status_code=400, detail="Document file not found on disk")
+    background_tasks.add_task(process_document, doc_id, row.file_path)
+    return {"message": f"文档 {doc_id} 已开始重新处理"}
+
+
+@router.delete("/{doc_id}")
+def delete_document(doc_id: int, user: dict = Depends(require_admin)):
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT file_path FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+
+        # Delete vectors, clauses, and document in one transaction
+        clause_ids = conn.execute(
+            text("SELECT id FROM clauses WHERE doc_id = :doc_id"),
+            {"doc_id": doc_id}
+        ).fetchall()
+        if clause_ids:
+            ids = [r.id for r in clause_ids]
+            placeholders = ", ".join(f":id_{i}" for i in range(len(ids)))
+            conn.execute(
+                text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
+                {f"id_{i}": rid for i, rid in enumerate(ids)}
+            )
+
+        conn.execute(
+            text("DELETE FROM clauses WHERE doc_id = :doc_id"),
+            {"doc_id": doc_id}
+        )
+        conn.execute(
+            text("DELETE FROM figures WHERE doc_id = :doc_id"),
+            {"doc_id": doc_id}
+        )
+        conn.execute(
+            text("DELETE FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 删除源文件
+    if row.file_path and os.path.exists(row.file_path):
+        os.remove(row.file_path)
+
+    # 清理页面预览图片
+    page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
+    if page_img_dir.exists():
+        shutil.rmtree(page_img_dir, ignore_errors=True)
+
+    return {"message": "Document deleted"}
