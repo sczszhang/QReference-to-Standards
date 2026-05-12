@@ -337,9 +337,7 @@ class TestSearch:
         assert resp.status_code == 401
 
     def test_search_returns_results(self, client, user_token):
-        """Search query matching seeded clauses → results."""
-        # Mock vector_service.search_similar to return results
-        # since search_similar uses vector search which is not available directly
+        """Search query matching seeded clauses → results (fallback to vector search)."""
         from app.models import SearchResult
         mock_results = [
             SearchResult(
@@ -356,13 +354,15 @@ class TestSearch:
             ),
         ]
 
-        with patch("app.routers.search.search_similar",
-                   return_value=mock_results):
-            resp = client.post(
-                "/api/search",
-                headers={"Authorization": f"Bearer {user_token}"},
-                json={"query": "高程精度", "top_k": 5}
-            )
+        with patch("app.services.typesense_service.search",
+                   return_value=None):  # Typesense unavailable → fallback
+            with patch("app.routers.search.search_similar",
+                       return_value=mock_results):
+                resp = client.post(
+                    "/api/search",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    json={"query": "高程精度", "top_k": 5}
+                )
         assert resp.status_code == 200
         data = resp.json()
         assert data["query"] == "高程精度"
@@ -375,17 +375,21 @@ class TestSearch:
         assert first["document"]["code"] == "GB/T 7929-2017"
         assert first["page_number"] == 12
         assert isinstance(first["score"], float)
+        # Fallback path has no highlight data
+        assert first.get("highlight") is None
 
     def test_search_empty_query(self, client, user_token):
         """Search with empty query → 200."""
         from app.models import SearchResult
-        with patch("app.routers.search.search_similar",
-                   return_value=[]):
-            resp = client.post(
-                "/api/search",
-                headers={"Authorization": f"Bearer {user_token}"},
-                json={"query": "", "top_k": 5}
-            )
+        with patch("app.services.typesense_service.search",
+                   return_value=None):
+            with patch("app.routers.search.search_similar",
+                       return_value=[]):
+                resp = client.post(
+                    "/api/search",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    json={"query": "", "top_k": 5}
+                )
         assert resp.status_code == 200
         assert resp.json()["total"] == 0
         assert resp.json()["results"] == []
@@ -401,13 +405,15 @@ class TestSearch:
                 document_code="GB/T 7929-2017", score=0.89
             ),
         ]
-        with patch("app.routers.search.search_similar",
-                   return_value=mock_results) as mock_call:
-            resp = client.post(
-                "/api/search",
-                headers={"Authorization": f"Bearer {user_token}"},
-                json={"query": "高程", "doc_id": 1}
-            )
+        with patch("app.services.typesense_service.search",
+                   return_value=None):
+            with patch("app.routers.search.search_similar",
+                       return_value=mock_results) as mock_call:
+                resp = client.post(
+                    "/api/search",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    json={"query": "高程", "doc_id": 1}
+                )
         assert resp.status_code == 200
         assert resp.json()["total"] == 1
         mock_call.assert_called_once_with("高程", top_k=10, doc_id=1)
@@ -425,12 +431,14 @@ class TestSearch:
             ),
         ]
 
-        with patch("app.routers.search.search_similar", return_value=mock_results):
-            resp = client.post(
-                "/api/search",
-                headers={"Authorization": f"Bearer {user_token}"},
-                json={"query": "高程精度", "top_k": 5}
-            )
+        with patch("app.services.typesense_service.search",
+                   return_value=None):
+            with patch("app.routers.search.search_similar", return_value=mock_results):
+                resp = client.post(
+                    "/api/search",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    json={"query": "高程精度", "top_k": 5}
+                )
         assert resp.status_code == 200
         data = resp.json()
         assert data["total"] == 1
@@ -440,6 +448,46 @@ class TestSearch:
         # figures field should exist (may be empty since no actual figures in DB)
         assert "figures" in result
         assert isinstance(result["figures"], list)
+
+    def test_search_returns_highlight_with_typesense(self, client, user_token):
+        """When Typesense is available, results include highlight info."""
+        from unittest.mock import MagicMock
+        mock_ts_response = {
+            "hits": [
+                {
+                    "document": {
+                        "id": "1", "clause_number": "4.2.3",
+                        "content": "1:500地形图高程精度要求为±0.5m",
+                        "standard_code": "GB/T 7929-2017",
+                        "standard_title": "地形图图式",
+                        "doc_id": 1, "page_number": 12,
+                    },
+                    "text_match_info": {"score": 890000},
+                    "highlights": [
+                        {"field": "content", "snippet": "高程精度要求为<b>±0.5m</b>",
+                         "indices": [0]},
+                    ],
+                }
+            ],
+            "found": 1,
+        }
+
+        with patch("app.services.typesense_service.get_client") as mock_get:
+            mock_client = MagicMock()
+            mock_client.collections.__getitem__.return_value.documents.search.return_value = mock_ts_response
+            mock_get.return_value = mock_client
+
+            resp = client.post(
+                "/api/search",
+                headers={"Authorization": f"Bearer {user_token}"},
+                json={"query": "高程精度", "top_k": 5}
+            )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        hl = data["results"][0].get("highlight")
+        assert hl is not None
+        assert "±0.5m" in hl["snippet"]
 
 
 # ═══════════════════════════════════════════════════════════════
