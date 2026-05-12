@@ -1,0 +1,26 @@
+{
+  "version": "1.0",
+  "updated": "2026-05-12",
+  "terms": [
+    {"term": "大地水准面", "category": "基础术语", "source": "GB/T 14911-2008", "wrong_forms": []},
+    {"term": "空间参考系", "category": "坐标系统", "wrong_forms": []},
+    {"term": "地理坐标系", "category": "坐标系统", "wrong_forms": []},
+    {"term": "投影坐标系", "category": "坐标系统", "wrong_forms": []},
+    {"term": "高程基准", "category": "高程系统", "wrong_forms": ["搞程基准"]},
+    {"term": "大地高", "category": "高程系统", "wrong_forms": ["大地搞"]},
+    {"term": "正常高", "category": "高程系统", "wrong_forms": []},
+    {"term": "伸缩尺", "category": "测量工具", "wrong_forms": ["仲缩尺", "申缩尺"]},
+    {"term": "全站仪", "category": "测量仪器", "wrong_forms": ["全站议", "全占仪"]},
+    {"term": "水准仪", "category": "测量仪器", "wrong_forms": ["水准议"]},
+    {"term": "经纬仪", "category": "测量仪器", "wrong_forms": ["经纬议"]},
+    {"term": "GNSS", "category": "卫星导航", "wrong_forms": ["GNNS", "GNS S"], "case_sensitive": true},
+    {"term": "RTK", "category": "卫星导航", "wrong_forms": ["RT K"], "case_sensitive": true},
+    {"term": "数字高程模型", "category": "测绘产品", "wrong_forms": []},
+    {"term": "数字正射影像图", "category": "测绘产品", "wrong_forms": []},
+    {"term": "数字线划图", "category": "测绘产品", "wrong_forms": []},
+    {"term": "控制测量", "category": "测量方法", "wrong_forms": []},
+    {"term": "碎部测量", "category": "测量方法", "wrong_forms": []},
+    {"term": "地形图", "category": "地图产品", "wrong_forms": []},
+    {"term": "地籍图", "category": "地图产品", "wrong_forms": []}
+  ]
+}
