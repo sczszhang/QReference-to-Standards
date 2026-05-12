@@ -25,6 +25,9 @@ data/page_images/
 data/uploads/
 qreference.db
 
+# Worktrees
+.worktrees/
+
 # OS
 Thumbs.db
 .DS_Store
