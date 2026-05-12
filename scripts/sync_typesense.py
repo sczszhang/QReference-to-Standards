@@ -63,8 +63,9 @@ def generate_embeddings(clauses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def rebuild_collection(client):
-    """Drop and recreate the Typesense collection."""
+    """Drop and recreate the Typesense collection. Return a fresh client."""
     from app import config
+    from app.services.typesense_service import get_client, get_client as _fresh
 
     try:
         client.collections[config.TYPESENSE_COLLECTION].delete()
@@ -72,9 +73,8 @@ def rebuild_collection(client):
     except Exception:
         pass  # may not exist yet
 
-    # Re-initialize — next get_client() call recreates the collection
-    from app.services.typesense_service import get_client
-    get_client()
+    # Force re-initialization to recreate the collection
+    return _fresh()
 
 
 def sync(client, clauses: List[Dict[str, Any]], dry_run: bool = False):
@@ -123,7 +123,7 @@ def main():
         sys.exit(1)
 
     if args.rebuild:
-        rebuild_collection(client)
+        client = rebuild_collection(client)
 
     clauses = fetch_all_clauses()
     if not clauses:

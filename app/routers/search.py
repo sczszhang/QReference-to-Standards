@@ -49,7 +49,7 @@ def _build_search_result(row) -> SearchResult:
     )
 
 
-def _to_response_items(results: list, req, fig_map: dict, highlights: dict = None) -> list:
+def _to_response_items(results: list, fig_map: dict, highlights: dict = None) -> list:
     """Convert search results to response items."""
     items = []
     for r in results:
@@ -116,7 +116,7 @@ def _clause_query(clause_number: str) -> SearchResponse:
             return SearchResponse(query=clause_number, results=[], total=0)
         results = [_build_search_result(r) for r in rows]
         fig_map = _fetch_figures(conn, results)
-        items = _to_response_items(results, clause_number, fig_map)
+        items = _to_response_items(results, fig_map)
         return SearchResponse(query=clause_number, results=items, total=len(items))
     finally:
         conn.close()
@@ -175,5 +175,5 @@ def search(req: SearchRequest, user: dict = Depends(get_current_user)):
     finally:
         conn.close()
 
-    items = _to_response_items(results, req, fig_map, highlights)
+    items = _to_response_items(results, fig_map, highlights)
     return SearchResponse(query=req.query, results=items, total=len(items))
