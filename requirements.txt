@@ -9,9 +9,8 @@ httpx>=0.27.0
 sqlalchemy>=2.0.0
 
 # ── OCR pipeline ──
-easyocr>=1.7.0
-paddlepaddle>=3.0.0,<3.1.0
 paddleocr>=2.9.0
+paddlepaddle-gpu==3.2.2
 PyMuPDF>=1.24.0
 
 # ── Vector embedding ──
@@ -19,6 +18,9 @@ sentence-transformers>=3.1.0
 
 # ── Data science (transitive, but list explicitly) ──
 numpy>=1.24.0
+
+# ── Search engine ──
+typesense>=0.17.0
 
 # ── MySQL ──
 pymysql>=1.1.0

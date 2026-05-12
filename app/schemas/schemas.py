@@ -44,6 +44,12 @@ class FigureResponse(BaseModel):
     figure_type: str
 
 
+class HighlightInfo(BaseModel):
+    snippet: Optional[str] = None
+    standard_number: Optional[str] = None
+    clause_number: Optional[str] = None
+
+
 class SearchResultItem(BaseModel):
     clause_id: int
     doc_id: Optional[int] = None
@@ -53,6 +59,7 @@ class SearchResultItem(BaseModel):
     document: DocumentInfo
     score: float
     figures: List[FigureResponse] = []
+    highlight: Optional[HighlightInfo] = None
 
 
 class SearchResponse(BaseModel):

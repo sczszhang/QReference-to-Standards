@@ -59,6 +59,13 @@ MIN_SCORE = 0.25
 # More candidates give the keyword scorer better material to work with.
 VECTOR_TOP_K_MULTIPLIER = 3
 
+# Typesense config
+TYPESENSE_HOST = os.getenv("TYPESENSE_HOST", "localhost")
+TYPESENSE_PORT = int(os.getenv("TYPESENSE_PORT", "8108"))
+TYPESENSE_PROTOCOL = os.getenv("TYPESENSE_PROTOCOL", "http")
+TYPESENSE_API_KEY = os.getenv("TYPESENSE_API_KEY", "xyz")
+TYPESENSE_COLLECTION = os.getenv("TYPESENSE_COLLECTION", "clauses")
+
 # OCR config
 OCR_LANG = "ch"
 OCR_DPI = 200
