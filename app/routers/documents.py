@@ -13,7 +13,7 @@ from app.config import UPLOAD_DIR, PAGE_IMAGES_DIR
 from app.database import get_connection
 from app.routers.dependencies import get_current_user, optional_user, require_admin
 from app.schemas.schemas import DocumentResponse, DocumentListResponse
-from app.services.ocr_service import ocr_pdf, analyze_layout, crop_figure, extract_caption
+from app.services.ocr_service import analyze_layout, crop_figure, extract_caption
 from app.services.text_processor import process_page_blocks, process_page_blocks_markdown
 from app.services.vector_service import embed_texts, batch_insert_vectors
 
