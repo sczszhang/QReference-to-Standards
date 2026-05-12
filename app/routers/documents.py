@@ -216,6 +216,41 @@ def process_document(doc_id: int, file_path: str):
         except Exception as e:
             logger.error("Vector embedding failed for doc %d: %s. Clauses are in DB.", doc_id, e)
 
+        # Typesense sync — independent from vector embedding (may reuse embeddings)
+        try:
+            if all_clause_ids:
+                from app.services.typesense_service import upsert_clause
+                conn2 = get_connection()
+                try:
+                    clause_rows = conn2.execute(
+                        text("""SELECT c.id, c.doc_id, c.clause_number, c.title AS clause_title,
+                                       c.content, c.page_number,
+                                       d.title AS standard_title, d.code AS standard_code
+                                FROM clauses c
+                                JOIN documents d ON c.doc_id = d.id
+                                WHERE c.doc_id = :doc_id"""),
+                        {"doc_id": doc_id}
+                    ).fetchall()
+                finally:
+                    conn2.close()
+                if clause_rows:
+                    contents = [r.content for r in clause_rows]
+                    embeddings = embed_texts(contents)
+                    for row, emb in zip(clause_rows, embeddings):
+                        upsert_clause({
+                            "id": row.id,
+                            "doc_id": row.doc_id,
+                            "clause_number": row.clause_number or "",
+                            "clause_title": row.clause_title or "",
+                            "content": row.content,
+                            "standard_code": row.standard_code or "",
+                            "standard_title": row.standard_title,
+                            "page_number": row.page_number or 0,
+                            "content_embedding": emb,
+                        })
+        except Exception as e:
+            logger.error("Typesense sync failed for doc %d: %s. Clauses are in DB.", doc_id, e)
+
         _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
     except Exception:
         logger.exception("Fatal error processing doc %d", doc_id)
