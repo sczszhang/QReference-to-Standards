@@ -37,6 +37,9 @@ def _init_paddle(gpu_memory_fraction: float = 0.5):
         paddle.set_device("gpu")
         if paddle.device.cuda.device_count() < 1:
             raise RuntimeError("No CUDA device available")
+        paddle.set_flags({
+            "FLAGS_fraction_of_gpu_memory_to_use": max(gpu_memory_fraction, 0.85),
+        })
     except Exception:
         paddle.set_device("cpu")
 
