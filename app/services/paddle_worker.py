@@ -79,12 +79,23 @@ def _init_pipeline():
     table.predict(Image.fromarray(blank))
     formula.predict(blank)
 
+    _debug_log("pipelines initialized")
+
     return {
         "layout": layout,
         "ocr": ocr,
         "table": table,
         "formula": formula,
     }
+
+
+def _debug_log(msg):
+    """Write debug message to file (stderr goes to PIPE, can't use print)."""
+    try:
+        with open("D:/QReference to Standards/_worker_debug.txt", "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
 
 
 def _poly_to_bbox(poly):
@@ -145,15 +156,18 @@ def process_page(page_path: str, pipelines: dict) -> dict:
     try:
         layout_raw = pipelines["layout"].predict(page_path)
         layout_regions = _parse_layout_result(layout_raw)
-    except Exception:
+    except Exception as e:
         layout_regions = []
+        _debug_log(f"layout error: {e}")
 
     # Step 2: OCR on full page
     try:
         ocr_raw = pipelines["ocr"].predict(page_path, use_textline_orientation=True)
         text_blocks = _parse_ocr_result(ocr_raw)
-    except Exception:
+        _debug_log(f"ocr raw len={len(ocr_raw)}, texts={len(text_blocks)}")
+    except Exception as e:
         text_blocks = []
+        _debug_log(f"ocr error: {e}")
 
     # Step 3: Table / Formula recognition for relevant layout regions
     page_img = Image.open(page_path).convert("RGB")
