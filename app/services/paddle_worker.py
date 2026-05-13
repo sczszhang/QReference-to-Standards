@@ -128,13 +128,11 @@ def _parse_layout_result(raw):
         return []
     page = raw[0]
     regions = []
-    for box in getattr(page, "boxes", []) or []:
-        label = (getattr(box, "label", "text") or "text").lower()
-        bbox = getattr(box, "bbox", [0, 0, 0, 0])
-        if isinstance(bbox, list) and len(bbox) == 4:
-            bbox = [float(v) for v in bbox]
-        else:
-            bbox = [0.0, 0.0, 0.0, 0.0]
+    boxes = page.get("boxes") or []
+    for box in boxes:
+        label = (box.get("label", "text") or "text").lower()
+        coord = box.get("coordinate", [0, 0, 0, 0])
+        bbox = [float(v) for v in coord] if len(coord) == 4 else [0.0, 0.0, 0.0, 0.0]
         regions.append({"type": label, "bbox": bbox, "content": ""})
     return regions
 
