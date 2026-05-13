@@ -59,9 +59,10 @@ def _init_pipeline():
     device = "gpu" if paddle.device.get_device().startswith("gpu") else "cpu"
 
     layout = LayoutDetection(device=device)
+    # OCR runs on CPU to save GPU memory for layout/table/formula models
     ocr = PaddleOCR(
         lang="ch",
-        device=device,
+        device="cpu",
         text_detection_model_name="PP-OCRv5_mobile_det",
         text_recognition_model_name="PP-OCRv5_mobile_rec",
         text_det_thresh=0.3,
