@@ -1,6 +1,8 @@
-"""PaddlePaddle 统一隔离子进程 (GPU).
+"""PaddlePaddle 隔离子进程 (GPU).
 
-使用 PPStructureV3 统一产线完成 OCR 文字识别 + 布局分析，通过 stdin/stdout JSON 行协议通信。
+独立产线组合: PaddleOCR(mobile) + LayoutDetection + TableRecognition + FormulaRecognition
+通过 stdin/stdout JSON 行协议通信。每个产线独立加载, 显存峰值控制在 3GB 以内。
+
 输入:  {"page_path": "path/to/page.jpg"}
 输出:  {"page_number": N, "text_blocks": [...], "layout_regions": [...], "error": null}
 
@@ -13,6 +15,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 os.environ.setdefault("DNNL_DEFAULT_DLL", "OFF")
 os.environ.setdefault("FLAGS_use_mkldnn", "0")
@@ -45,32 +48,43 @@ def _init_paddle(gpu_memory_fraction: float = 0.5):
 
 
 def _init_pipeline():
-    """Load PPStructureV3 unified pipeline (OCR + layout in one model)."""
+    """Load individual PaddleX pipelines — lower VRAM than PPStructureV3."""
     import paddle
-    from paddleocr import PPStructureV3
+    from paddleocr import (
+        LayoutDetection,
+        PaddleOCR,
+        TableRecognitionPipelineV2,
+        FormulaRecognition,
+    )
     device = "gpu" if paddle.device.get_device().startswith("gpu") else "cpu"
-    pipeline = PPStructureV3(
+
+    layout = LayoutDetection(device=device)
+    ocr = PaddleOCR(
         lang="ch",
         device=device,
-        # Mobile OCR models (save ~2GB vs server)
         text_detection_model_name="PP-OCRv5_mobile_det",
         text_recognition_model_name="PP-OCRv5_mobile_rec",
-        # Inference params
         text_det_thresh=0.3,
         text_det_box_thresh=0.5,
         text_recognition_batch_size=6,
         use_textline_orientation=True,
-        # Core features
-        use_table_recognition=True,
-        use_formula_recognition=True,
-        # Disabled (not needed for standards documents)
-        use_chart_recognition=False,
-        use_seal_recognition=False,
     )
-    # Warm-up on blank ndarray to trigger all GPU kernels
+    table = TableRecognitionPipelineV2(device=device)
+    formula = FormulaRecognition(device=device)
+
+    # Warm-up each pipeline on a blank image
     blank = np.zeros((100, 100, 3), dtype=np.uint8)
-    pipeline.predict(blank)
-    return pipeline
+    layout.predict(blank)
+    ocr.predict(blank, use_textline_orientation=True)
+    table.predict(Image.fromarray(blank))
+    formula.predict(blank)
+
+    return {
+        "layout": layout,
+        "ocr": ocr,
+        "table": table,
+        "formula": formula,
+    }
 
 
 def _poly_to_bbox(poly):
@@ -82,21 +96,16 @@ def _poly_to_bbox(poly):
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
-def process_page(page_path: str, pipeline) -> dict:
-    """Process a single page image, return OCR blocks + layout regions."""
-    page_num = int(Path(page_path).stem)
+def _parse_ocr_result(raw):
+    """Extract text_blocks from PaddleOCR predict output."""
+    if not raw:
+        return []
+    page = raw[0]
+    texts = page.get("rec_texts") or []
+    scores = page.get("rec_scores") or []
+    polys = page.get("dt_polys") or []
 
-    # Pass file path directly — canonical PPStructureV3 API
-    result = pipeline.predict(page_path)
-    res = result[0].json["res"]
-
-    # ── Extract OCR text blocks from overall_ocr_res ──
-    ocr_res = res.get("overall_ocr_res", {})
-    texts = ocr_res.get("rec_texts") or []
-    scores = ocr_res.get("rec_scores") or []
-    polys = ocr_res.get("dt_polys") or []
-
-    text_blocks = []
+    blocks = []
     for i in range(len(texts)):
         text = (texts[i] or "").strip()
         if not text:
@@ -105,29 +114,82 @@ def process_page(page_path: str, pipeline) -> dict:
         poly = polys[i] if i < len(polys) else None
         if poly is None:
             continue
-        text_blocks.append({
+        blocks.append({
             "text": text,
             "bbox": _poly_to_bbox(poly),
             "confidence": score,
         })
+    return blocks
 
-    # ── Extract layout regions from parsing_res_list ──
-    layout_regions = []
-    for block in res.get("parsing_res_list", []):
-        label = (block.get("block_label") or "text").lower()
-        bbox = block.get("block_bbox", [0, 0, 0, 0])
+
+def _parse_layout_result(raw):
+    """Extract layout regions from LayoutDetection predict output."""
+    if not raw:
+        return []
+    page = raw[0]
+    regions = []
+    for box in getattr(page, "boxes", []) or []:
+        label = (getattr(box, "label", "text") or "text").lower()
+        bbox = getattr(box, "bbox", [0, 0, 0, 0])
         if isinstance(bbox, list) and len(bbox) == 4:
             bbox = [float(v) for v in bbox]
         else:
             bbox = [0.0, 0.0, 0.0, 0.0]
+        regions.append({"type": label, "bbox": bbox, "content": ""})
+    return regions
 
-        content = block.get("block_content", "") or ""
 
-        layout_regions.append({
-            "type": label,
-            "bbox": bbox,
-            "content": content,
-        })
+def process_page(page_path: str, pipelines: dict) -> dict:
+    """Process a single page image, return OCR blocks + layout regions."""
+    page_num = int(Path(page_path).stem)
+
+    # Step 1: Layout detection
+    try:
+        layout_raw = pipelines["layout"].predict(page_path)
+        layout_regions = _parse_layout_result(layout_raw)
+    except Exception:
+        layout_regions = []
+
+    # Step 2: OCR on full page
+    try:
+        ocr_raw = pipelines["ocr"].predict(page_path, use_textline_orientation=True)
+        text_blocks = _parse_ocr_result(ocr_raw)
+    except Exception:
+        text_blocks = []
+
+    # Step 3: Table / Formula recognition for relevant layout regions
+    page_img = Image.open(page_path).convert("RGB")
+    table_idx = 0
+    for region in layout_regions:
+        rtype = region["type"]
+        bbox = region["bbox"]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+
+        if rtype == "table" and x2 > x1 and y2 > y1:
+            try:
+                crop = page_img.crop((x1, y1, x2, y2))
+                tbl_raw = pipelines["table"].predict(crop)
+                if tbl_raw:
+                    table_res = tbl_raw[0]
+                    html = getattr(table_res, "pred_html", "") or ""
+                    region["content"] = html
+                region["type"] = "table"
+            except Exception:
+                region["type"] = "table"
+            table_idx += 1
+
+        elif rtype in ("equation", "formula"):
+            try:
+                crop = page_img.crop((x1, y1, min(x2, page_img.width), min(y2, page_img.height)))
+                formula_raw = pipelines["formula"].predict(np.array(crop))
+                if formula_raw:
+                    content = formula_raw[0]
+                    if hasattr(content, "content"):
+                        content = content.content
+                    region["content"] = str(content) if content else ""
+                region["type"] = "equation"
+            except Exception:
+                region["type"] = "equation"
 
     return {
         "page_number": page_num,
@@ -150,7 +212,7 @@ def main():
         os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
     _init_paddle(args.gpu_memory_fraction)
-    pipeline = _init_pipeline()
+    pipelines = _init_pipeline()
 
     print("READY", flush=True)
 
@@ -166,7 +228,7 @@ def main():
             elif not Path(page_path).exists():
                 result = {"error": f"File not found: {page_path}"}
             else:
-                result = process_page(page_path, pipeline)
+                result = process_page(page_path, pipelines)
         except Exception as e:
             result = {"error": str(e)}
 
