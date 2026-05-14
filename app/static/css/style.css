@@ -1852,6 +1852,34 @@ a:hover { color: var(--accent-soft); }
   text-overflow: ellipsis;
 }
 
+/* ── Embedded Tables ── */
+.embedded-table {
+  margin: 16px 0;
+  padding: 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+}
+.embedded-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 0;
+}
+.embedded-table th,
+.embedded-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border: 1px solid var(--border-subtle);
+}
+.embedded-table th {
+  background: var(--bg-surface);
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--accent-soft);
+}
+
 /* ── Markdown Tables ── */
 .result-content table {
   width: 100%;

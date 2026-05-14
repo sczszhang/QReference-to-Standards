@@ -176,6 +176,8 @@ def process_document(doc_id: int, file_path: str):
                                 logger.error("Figure processing failed page %d: %s", page_num, e)
 
                     chapters = split_clauses(paragraphs)
+                    page_clause_ids = []
+                    page_clause_contents = []
                     for clause in chapters:
                         fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
                         fields["doc_id"] = doc_id
@@ -185,6 +187,22 @@ def process_document(doc_id: int, file_path: str):
                         )
                         all_clause_ids.append(result.lastrowid)
                         all_contents.append(clause["content"])
+                        page_clause_ids.append(result.lastrowid)
+                        page_clause_contents.append(clause["content"])
+
+                    # Embed table HTML into matching clauses on this page
+                    table_regions = [r for r in layout_regions if r["type"] == "table" and r.get("content")]
+                    for tbl in table_regions:
+                        tbl_html = tbl["content"]
+                        if "<table" not in tbl_html:
+                            continue
+                        if page_clause_ids:
+                            wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
+                            conn.execute(
+                                text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
+                                {"tbl": wrapped, "id": page_clause_ids[-1]}
+                            )
+                            conn.commit()
 
                     conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
                     conn.commit()
@@ -244,6 +262,8 @@ def process_document(doc_id: int, file_path: str):
                                 logger.error("Figure processing failed page %d: %s", page_num, e)
 
                     chapters = split_clauses(paragraphs)
+                    page_clause_ids = []
+                    page_clause_contents = []
                     for clause in chapters:
                         fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
                         fields["doc_id"] = doc_id
@@ -253,6 +273,22 @@ def process_document(doc_id: int, file_path: str):
                         )
                         all_clause_ids.append(result.lastrowid)
                         all_contents.append(clause["content"])
+                        page_clause_ids.append(result.lastrowid)
+                        page_clause_contents.append(clause["content"])
+
+                    # Embed table HTML into matching clauses on this page
+                    table_regions = [r for r in layout_regions if r["type"] == "table" and r.get("content")]
+                    for tbl in table_regions:
+                        tbl_html = tbl["content"]
+                        if "<table" not in tbl_html:
+                            continue
+                        if page_clause_ids:
+                            wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
+                            conn.execute(
+                                text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
+                                {"tbl": wrapped, "id": page_clause_ids[-1]}
+                            )
+                            conn.commit()
 
                     conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
                     conn.commit()
