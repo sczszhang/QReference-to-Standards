@@ -226,26 +226,39 @@ def _call_paddle(page_image_path: str) -> Dict:
     _paddle_process.stdin.flush()
 
     # Read lines until we get valid JSON (skip C++ stdout noise from PaddlePaddle)
-    for _ in range(50):  # safety limit — avoid infinite loop
+    for _ in range(50):
         response = _paddle_process.stdout.readline()
         if not response:
             # Process died — restart and retry once
             logger.warning("Paddle 子进程无响应，重启重试...")
-            _restart_paddle_worker()
+            try:
+                _restart_paddle_worker()
+            except Exception:
+                _paddle_process = None
+                return {"error": "Paddle worker restart failed"}
             _paddle_process.stdin.write(request)
             _paddle_process.stdin.flush()
-            response = _paddle_process.stdout.readline()
-            if not response:
-                raise RuntimeError("Paddle 子进程重启后仍无法响应")
+            # After restart, also skip non-JSON lines
+            for _ in range(50):
+                response = _paddle_process.stdout.readline()
+                if not response:
+                    _paddle_process = None
+                    return {"error": "Paddle worker died after restart"}
+                try:
+                    _paddle_call_count += 1
+                    return json.loads(response)
+                except json.JSONDecodeError:
+                    continue
+            _paddle_process = None
+            return {"error": "Paddle worker returned no valid JSON after restart"}
         try:
             _paddle_call_count += 1
             return json.loads(response)
         except json.JSONDecodeError:
-            # C++ noise on stdout — skip and read next line
             logger.debug("跳过 Paddle 非 JSON 输出: %s", response.strip()[:100])
             continue
 
-    raise RuntimeError("Paddle 子进程连续 50 行无有效 JSON 响应")
+    return {"error": "Paddle worker: 50 non-JSON lines in a row"}
 
 
 # ── 主处理函数 ──
