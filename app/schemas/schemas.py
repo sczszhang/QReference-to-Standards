@@ -147,3 +147,14 @@ class FeedbackUpdate(BaseModel):
     status: Optional[str] = Field(None, pattern=r"^(confirmed|completed|rejected)$")
     corrected_content: Optional[str] = Field(None, min_length=1)
     admin_note: Optional[str] = None
+
+
+class ClauseUpdateRequest(BaseModel):
+    clause_number: str | None = None
+    clause_title: str | None = None
+    content: str | None = None
+    clause_type: str | None = None
+    page_number: int | None = None
+    keywords: str | None = None
+    chapter_title: str | None = None
+    is_corrected: bool | None = None

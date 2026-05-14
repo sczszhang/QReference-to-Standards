@@ -568,6 +568,141 @@ def get_figure_image(doc_id: int, figure_id: int, user: dict = Depends(optional_
     return Response(content=data, media_type="image/jpeg")
 
 
+# ── Clause Review / Audit (Admin) ──
+
+from app.schemas.schemas import ClauseUpdateRequest
+
+
+@router.get("/{doc_id}/clauses")
+def list_clauses_for_review(
+    doc_id: int, page: int | None = None, status: str | None = None,
+    offset: int = 0, limit: int = 50, user: dict = Depends(require_admin)
+):
+    """List clauses for admin review with optional filters."""
+    conn = get_connection()
+    try:
+        conditions = ["c.doc_id = :doc_id"]
+        params = {"doc_id": doc_id}
+        if page is not None:
+            conditions.append("c.page_number = :page")
+            params["page"] = page
+        if status == "corrected":
+            conditions.append("c.is_corrected = 1")
+        elif status == "uncorrected":
+            conditions.append("(c.is_corrected IS NULL OR c.is_corrected = 0)")
+        where = " AND ".join(conditions)
+
+        total = conn.execute(
+            text(f"SELECT COUNT(*) FROM clauses c WHERE {where}"), params
+        ).fetchone()[0]
+
+        rows = conn.execute(
+            text(f"""SELECT c.id, c.doc_id, c.clause_number, c.clause_title, c.content,
+                           c.clause_type, c.page_number, c.keywords, c.chapter_title,
+                           c.is_corrected, d.title as doc_title, d.code as doc_code
+                    FROM clauses c JOIN documents d ON c.doc_id = d.id
+                    WHERE {where} ORDER BY c.page_number, c.id
+                    LIMIT :limit OFFSET :offset"""),
+            {**params, "limit": limit, "offset": offset}
+        ).fetchall()
+
+        items = [{
+            "id": r.id, "doc_id": r.doc_id,
+            "clause_number": r.clause_number or "",
+            "clause_title": r.clause_title or "",
+            "content": r.content or "",
+            "clause_type": r.clause_type or "normal",
+            "page_number": r.page_number,
+            "keywords": r.keywords or "",
+            "chapter_title": r.chapter_title or "",
+            "is_corrected": bool(r.is_corrected),
+            "document": {"title": r.doc_title, "code": r.doc_code},
+        } for r in rows]
+        return {"total": total, "items": items}
+    finally:
+        conn.close()
+
+
+@router.get("/clauses/{clause_id}")
+def get_clause_detail(clause_id: int, user: dict = Depends(require_admin)):
+    conn = get_connection()
+    try:
+        r = conn.execute(
+            text("""SELECT c.*, d.title as doc_title, d.code as doc_code
+                    FROM clauses c JOIN documents d ON c.doc_id = d.id
+                    WHERE c.id = :id"""), {"id": clause_id}
+        ).fetchone()
+        if not r:
+            raise HTTPException(status_code=404, detail="Clause not found")
+        return {
+            "id": r.id, "doc_id": r.doc_id,
+            "clause_number": r.clause_number or "",
+            "clause_title": r.clause_title or "",
+            "content": r.content or "",
+            "clause_type": r.clause_type or "normal",
+            "page_number": r.page_number,
+            "keywords": r.keywords or "",
+            "chapter_title": r.chapter_title or "",
+            "is_corrected": bool(r.is_corrected),
+            "document": {"title": r.doc_title, "code": r.doc_code},
+        }
+    finally:
+        conn.close()
+
+
+@router.put("/clauses/{clause_id}")
+def update_clause(clause_id: int, req: ClauseUpdateRequest, user: dict = Depends(require_admin)):
+    """Update clause fields (admin audit)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id FROM clauses WHERE id = :id"), {"id": clause_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Clause not found")
+
+        updates = {}
+        for field in ("clause_number", "clause_title", "content", "clause_type",
+                       "page_number", "keywords", "chapter_title"):
+            val = getattr(req, field, None)
+            if val is not None:
+                updates[field] = val
+        if req.is_corrected is not None:
+            updates["is_corrected"] = 1 if req.is_corrected else 0
+
+        if updates:
+            sets = ", ".join(f"{k} = :{k}" for k in updates)
+            conn.execute(
+                text(f"UPDATE clauses SET {sets} WHERE id = :id"),
+                {**updates, "id": clause_id}
+            )
+            conn.commit()
+            if "content" in updates:
+                from app.services.vector_service import embed_texts, batch_insert_vectors
+                vec = embed_texts([updates["content"]])
+                batch_insert_vectors([clause_id], vec)
+
+        return {"message": "Clause updated", "fields": list(updates.keys())}
+    finally:
+        conn.close()
+
+
+@router.get("/{doc_id}/clauses/stats")
+def clause_review_stats(doc_id: int, user: dict = Depends(require_admin)):
+    conn = get_connection()
+    try:
+        total = conn.execute(
+            text("SELECT COUNT(*) FROM clauses WHERE doc_id = :id"), {"id": doc_id}
+        ).fetchone()[0]
+        corrected = conn.execute(
+            text("SELECT COUNT(*) FROM clauses WHERE doc_id = :id AND is_corrected = 1"),
+            {"id": doc_id}
+        ).fetchone()[0]
+        return {"total": total, "corrected": corrected, "uncorrected": total - corrected}
+    finally:
+        conn.close()
+
+
 @router.post("/{doc_id}/reprocess")
 def reprocess_document(doc_id: int, background_tasks: BackgroundTasks, user: dict = Depends(require_admin)):
     """重新处理文档（OCR + 布局分析 + 向量化），用于修复或更新处理结果。"""
