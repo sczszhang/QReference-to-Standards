@@ -14,8 +14,6 @@ from app.database import get_connection
 from app.routers.dependencies import get_current_user, optional_user, require_admin
 from app.schemas.schemas import DocumentResponse, DocumentListResponse
 from app.services.ocr_service import crop_figure, extract_caption
-from app.services.typesense_service import delete_clause as typesense_delete_clause
-from app.services.vector_service import embed_texts, batch_insert_vectors
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -53,10 +51,11 @@ def _doc_from_row(row):
 
 
 def process_document(doc_id: int, file_path: str):
-    """后台处理文档：类型检测 → 分流 → OCR/文本提取 → 规则引擎 → 向量化 → 入库。"""
+    """Phase 1: PDF → OCR → Markdown assembly → save content_md.
+    Clause structuring (Phase 2) happens when admin triggers POST /{doc_id}/structure."""
     _set_status(doc_id, "processing")
 
-    # Clean up previous run
+    # Clean up previous run data
     conn = get_connection()
     try:
         clause_ids = [r.id for r in conn.execute(
@@ -78,309 +77,164 @@ def process_document(doc_id: int, file_path: str):
     if fig_cleanup_dir.exists():
         shutil.rmtree(fig_cleanup_dir, ignore_errors=True)
 
+    from app.services.ocr_service import (
+        pdf_to_images, process_pdf_page, start_paddle_worker,
+    )
+
+    import fitz
+    pdf_doc = fitz.open(file_path)
+    total_pages = len(pdf_doc)
+    pdf_doc.close()
+
+    logger.info("文档 %d: %d 页", doc_id, total_pages)
+    _set_status(doc_id, "processing", pages_total=total_pages)
+
+    start_paddle_worker()
+
+    conn = get_connection()
     try:
-        from app.services.ocr_service import (
-            detect_pdf_type, pdf_to_images, process_pdf_page, _extract_text_blocks,
-            start_paddle_worker,
-        )
-        from app.services.rule_engine import (
-            lines_from_ocr_blocks, segment_paragraphs, normalize_text,
-            split_clauses, extract_fields,
-        )
+        page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
+        page_img_dir.mkdir(parents=True, exist_ok=True)
+        page_markdowns = []
 
-        from app.config import TERM_LIBRARY_PATH
-        from app.services.term_library import TermLibrary
-        term_library = None
-        try:
-            term_library = TermLibrary(str(TERM_LIBRARY_PATH))
-        except Exception as e:
-            logger.warning("术语库未加载，跳过术语校验: %s", e)
+        images = pdf_to_images(file_path)
+        for page_idx, img in enumerate(images):
+            page_num = page_idx + 1
+            img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
 
-        import fitz
-        pdf_doc = fitz.open(file_path)
-        total_pages = len(pdf_doc)
-        pdf_doc.close()
+            img_path = str(page_img_dir / f"{page_num}.jpg")
+            result = process_pdf_page(img_path, page_num)
 
-        pdf_type = detect_pdf_type(file_path)
-        logger.info("文档 %d: PDF 类型 = %s (%d 页)", doc_id, pdf_type, total_pages)
-        _set_status(doc_id, "processing", pages_total=total_pages)
+            if result.get("error"):
+                logger.error("Page %d error: %s", page_num, result["error"])
+                continue
 
-        # Always need paddle for layout analysis (figures/tables)
-        start_paddle_worker()
+            text_blocks = result.get("text_blocks", [])
+            layout_regions = result.get("layout_regions", [])
 
-        # Get standard_code from document
-        conn = get_connection()
-        try:
-            doc_row = conn.execute(
-                text("SELECT code FROM documents WHERE id = :id"), {"id": doc_id}
-            ).fetchone()
-            standard_code = doc_row.code if doc_row else ""
-        finally:
-            conn.close()
+            # Skip blank/near-blank pages
+            total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
+            if len(text_blocks) < 3 or total_chars < 50:
+                logger.info("Page %d skipped (blank: %d blocks, %d chars)",
+                            page_num, len(text_blocks), total_chars)
+                conn.execute(
+                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
+                    {"processed": page_num, "id": doc_id}
+                )
+                conn.commit()
+                continue
 
-        conn = get_connection()
-        try:
-            all_clause_ids = []
-            all_contents = []
-
-            page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
-            page_img_dir.mkdir(parents=True, exist_ok=True)
-
-            if pdf_type == "text":
-                pdf_doc = fitz.open(file_path)
-                page_images = pdf_to_images(file_path, dpi=150)
-                for page_num in range(1, total_pages + 1):
-                    page = pdf_doc[page_num - 1]
-                    page_img = page_images[page_num - 1]
-
-                    page_img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
-
-                    text_blocks = _extract_text_blocks(page)
-
-                    # Skip blank/near-blank pages
-                    total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
-                    if len(text_blocks) < 3 or total_chars < 50:
-                        logger.info("Page %d skipped (blank: %d blocks, %d chars)", page_num, len(text_blocks), total_chars)
-                        conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
-                        conn.commit()
-                        continue
-
-                    img_path = str(page_img_dir / f"{page_num}.jpg")
-                    paddle_result = process_pdf_page(img_path, page_num)
-                    layout_regions = paddle_result.get("layout_regions", [])
-
-                    lines = lines_from_ocr_blocks(text_blocks)
-                    paragraphs = segment_paragraphs(lines)
-                    paragraphs = [normalize_text(p) for p in paragraphs]
-
-                    figure_regions = [
-                        r for r in layout_regions
-                        if r["type"] in ("figure", "table", "equation", "image")
-                    ]
-
-                    # Process figures
-                    page_figure_ids = {}
-                    if figure_regions:
-                        fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
-                        fig_save_dir.mkdir(parents=True, exist_ok=True)
-                        from app.services.ocr_service import crop_figure, extract_caption
-                        from PIL import Image as PILImage
-                        page_img_pil = PILImage.open(img_path)
-                        for fig_idx, fig in enumerate(figure_regions):
-                            try:
-                                caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
-                                fig_img = crop_figure(page_img_pil, fig["bbox"])
-                                result = conn.execute(
-                                    text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
-                                    {"doc_id": doc_id, "page_number": page_num, "bbox_json": json.dumps(fig["bbox"]), "caption": caption, "figure_type": fig["type"]}
-                                )
-                                fig_db_id = result.lastrowid
-                                page_figure_ids[fig_idx] = fig_db_id
-                                fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
-                                fig_img.save(str(fig_image_path), "JPEG", quality=85)
-                                conn.execute(text("UPDATE figures SET image_path = :path WHERE id = :id"), {"path": str(fig_image_path), "id": fig_db_id})
-                                conn.commit()
-                            except Exception as e:
-                                logger.error("Figure processing failed page %d: %s", page_num, e)
-
-                    chapters = split_clauses(paragraphs)
-                    page_clause_ids = []
-                    page_clause_contents = []
-                    for clause in chapters:
-                        fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
-                        fields["doc_id"] = doc_id
-                        result = conn.execute(
-                            text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
-                            fields
+            # Process figures (tables, figures, equations for display in search results)
+            figure_regions = [
+                r for r in layout_regions
+                if r["type"] in ("figure", "table", "equation", "image")
+            ]
+            if figure_regions:
+                fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+                fig_save_dir.mkdir(parents=True, exist_ok=True)
+                from app.services.ocr_service import crop_figure, extract_caption
+                from PIL import Image as PILImage
+                page_img_pil = PILImage.open(img_path)
+                for fig_idx, fig in enumerate(figure_regions):
+                    try:
+                        caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
+                        fig_img = crop_figure(page_img_pil, fig["bbox"])
+                        fig_result = conn.execute(
+                            text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
+                            {"doc_id": doc_id, "page_number": page_num,
+                             "bbox_json": json.dumps(fig["bbox"]),
+                             "caption": caption, "figure_type": fig["type"]}
                         )
-                        all_clause_ids.append(result.lastrowid)
-                        all_contents.append(clause["content"])
-                        page_clause_ids.append(result.lastrowid)
-                        page_clause_contents.append(clause["content"])
-
-                    # Embed table HTML into matching clauses on this page
-                    table_regions = [r for r in layout_regions if r["type"] == "table" and r.get("content")]
-                    for tbl in table_regions:
-                        tbl_html = tbl["content"]
-                        if "<table" not in tbl_html:
-                            continue
-                        if page_clause_ids:
-                            # Match table to nearest clause by vertical position (y1)
-                            ty1 = tbl["bbox"][1]
-                            target_idx = len(page_clause_ids) - 1
-                            for idx in range(len(page_clause_ids)):
-                                ratio = (idx + 1) / len(page_clause_ids)
-                                est_y = ratio * 3500  # rough page height in layout coords
-                                if est_y >= ty1:
-                                    target_idx = idx
-                                    break
-                            wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
-                            conn.execute(
-                                text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
-                                {"tbl": wrapped, "id": page_clause_ids[target_idx]}
-                            )
-                            conn.commit()
-
-                    conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
-                    conn.commit()
-                pdf_doc.close()
-            else:
-                images = pdf_to_images(file_path)
-                for page_idx, img in enumerate(images):
-                    page_num = page_idx + 1
-                    img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
-
-                    img_path = str(page_img_dir / f"{page_num}.jpg")
-                    paddle_result = process_pdf_page(img_path, page_num)
-
-                    if paddle_result.get("error"):
-                        logger.error("Page %d error: %s", page_num, paddle_result["error"])
-                        continue
-
-                    text_blocks = paddle_result.get("text_blocks", [])
-                    layout_regions = paddle_result.get("layout_regions", [])
-
-                    # Skip blank/near-blank pages: < 3 blocks or < 50 total chars
-                    total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
-                    if len(text_blocks) < 3 or total_chars < 50:
-                        logger.info("Page %d skipped (blank: %d blocks, %d chars)", page_num, len(text_blocks), total_chars)
-                        conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
-                        conn.commit()
-                        continue
-
-                    lines = lines_from_ocr_blocks(text_blocks)
-                    paragraphs = segment_paragraphs(lines)
-                    paragraphs = [normalize_text(p) for p in paragraphs]
-
-                    figure_regions = [
-                        r for r in layout_regions
-                        if r["type"] in ("figure", "table", "equation", "image")
-                    ]
-
-                    page_figure_ids = {}
-                    if figure_regions:
-                        fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
-                        fig_save_dir.mkdir(parents=True, exist_ok=True)
-                        from app.services.ocr_service import crop_figure, extract_caption
-                        from PIL import Image as PILImage
-                        page_img_pil = PILImage.open(img_path)
-                        for fig_idx, fig in enumerate(figure_regions):
-                            try:
-                                caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
-                                fig_img = crop_figure(page_img_pil, fig["bbox"])
-                                result = conn.execute(
-                                    text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
-                                    {"doc_id": doc_id, "page_number": page_num, "bbox_json": json.dumps(fig["bbox"]), "caption": caption, "figure_type": fig["type"]}
-                                )
-                                fig_db_id = result.lastrowid
-                                page_figure_ids[fig_idx] = fig_db_id
-                                fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
-                                fig_img.save(str(fig_image_path), "JPEG", quality=85)
-                                conn.execute(text("UPDATE figures SET image_path = :path WHERE id = :id"), {"path": str(fig_image_path), "id": fig_db_id})
-                                conn.commit()
-                            except Exception as e:
-                                logger.error("Figure processing failed page %d: %s", page_num, e)
-
-                    chapters = split_clauses(paragraphs)
-                    page_clause_ids = []
-                    page_clause_contents = []
-                    for clause in chapters:
-                        fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
-                        fields["doc_id"] = doc_id
-                        result = conn.execute(
-                            text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
-                            fields
+                        fig_db_id = fig_result.lastrowid
+                        fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
+                        fig_img.save(str(fig_image_path), "JPEG", quality=85)
+                        conn.execute(
+                            text("UPDATE figures SET image_path = :path WHERE id = :id"),
+                            {"path": str(fig_image_path), "id": fig_db_id}
                         )
-                        all_clause_ids.append(result.lastrowid)
-                        all_contents.append(clause["content"])
-                        page_clause_ids.append(result.lastrowid)
-                        page_clause_contents.append(clause["content"])
+                        conn.commit()
+                    except Exception as e:
+                        logger.error("Figure crop failed page %d: %s", page_num, e)
 
-                    # Embed table HTML into matching clauses on this page
-                    table_regions = [r for r in layout_regions if r["type"] == "table" and r.get("content")]
-                    for tbl in table_regions:
-                        tbl_html = tbl["content"]
-                        if "<table" not in tbl_html:
-                            continue
-                        if page_clause_ids:
-                            # Match table to nearest clause by vertical position (y1)
-                            ty1 = tbl["bbox"][1]
-                            target_idx = len(page_clause_ids) - 1
-                            for idx in range(len(page_clause_ids)):
-                                ratio = (idx + 1) / len(page_clause_ids)
-                                est_y = ratio * 3500  # rough page height in layout coords
-                                if est_y >= ty1:
-                                    target_idx = idx
-                                    break
-                            wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
-                            conn.execute(
-                                text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
-                                {"tbl": wrapped, "id": page_clause_ids[target_idx]}
-                            )
-                            conn.commit()
+            # Get page markdown from paddle result
+            page_md = result.get("page_markdown", "")
+            if not page_md:
+                # Fallback: concatenate text blocks
+                parts = [tb.get("text", "") for tb in text_blocks if tb.get("text")]
+                page_md = "\n\n".join(parts)
 
-                    conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
-                    conn.commit()
+            page_markdowns.append(f"<!-- page={page_num} -->\n\n{page_md}")
 
-            conn.execute(text("UPDATE documents SET page_count = :count WHERE id = :id"), {"count": total_pages, "id": doc_id})
+            conn.execute(
+                text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
+                {"processed": page_num, "id": doc_id}
+            )
             conn.commit()
-        finally:
-            conn.close()
 
-        try:
-            if all_contents:
-                from app.services.vector_service import embed_texts, batch_insert_vectors
-                vectors = embed_texts(all_contents)
-                batch_insert_vectors(all_clause_ids, vectors)
-        except Exception as e:
-            logger.error("Vector embedding failed for doc %d: %s", doc_id, e)
+        # Save full document markdown
+        full_md = "\n\n---\n\n".join(page_markdowns)
+        conn.execute(
+            text("UPDATE documents SET content_md = :md, md_status = 'pending', page_count = :count WHERE id = :id"),
+            {"md": full_md, "count": total_pages, "id": doc_id}
+        )
+        conn.commit()
+        logger.info("Document %d: saved %d chars of markdown, md_status=pending",
+                     doc_id, len(full_md))
+    finally:
+        conn.close()
 
-        # Typesense sync — independent from vector embedding
-        if all_clause_ids:
-            try:
-                import socket
-                s = socket.socket()
-                s.settimeout(2)
-                if s.connect_ex(("localhost", 8108)) != 0:
-                    s.close()
-                    raise ConnectionError("Typesense not reachable")
-                s.close()
-                from app.services.typesense_service import upsert_clause
-                conn2 = get_connection()
-                try:
-                    clause_rows = conn2.execute(
-                        text("""SELECT c.id, c.doc_id, c.clause_number, c.clause_title,
-                                       c.content, c.page_number,
-                                       d.title AS standard_title, d.code AS standard_code
-                                FROM clauses c
-                                JOIN documents d ON c.doc_id = d.id
-                                WHERE c.doc_id = :doc_id"""),
-                        {"doc_id": doc_id}
-                    ).fetchall()
-                finally:
-                    conn2.close()
-                if clause_rows:
-                    contents = [r.content for r in clause_rows]
-                    embeddings = embed_texts(contents)
-                    for row, emb in zip(clause_rows, embeddings):
-                        upsert_clause({
-                            "id": row.id,
-                            "doc_id": row.doc_id,
-                            "clause_number": row.clause_number or "",
-                            "clause_title": row.clause_title or "",
-                            "content": row.content,
-                            "standard_code": row.standard_code or "",
-                            "standard_title": row.standard_title,
-                            "page_number": row.page_number or 0,
-                            "content_embedding": emb,
-                        })
-            except Exception as e:
-                logger.warning("Typesense sync skipped for doc %d: %s", doc_id, e)
+    _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
 
-        _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
-    except Exception:
-        logger.exception("Fatal error processing doc %d", doc_id)
-        _set_status(doc_id, "failed")
+
+async def structure_document_clauses(doc_id: int):
+    """Phase 2: Trigger DeepSeek structuring on reviewed markdown. Called by admin."""
+    from app.services.llm_service import structure_document, compute_md_offsets
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT content_md FROM documents WHERE id = :id AND md_status = 'reviewed'"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row or not row.content_md:
+            raise ValueError("Document not found or markdown not reviewed yet")
+
+        content_md = row.content_md
+        clauses = await structure_document(content_md)
+        clauses = compute_md_offsets(clauses, content_md)
+
+        inserted = 0
+        for clause in clauses:
+            conn.execute(
+                text("""INSERT INTO clauses
+                    (doc_id, clause_number, clause_title, content, clause_type,
+                     page_number, keywords, md_offset, md_length, is_corrected)
+                    VALUES (:doc_id, :clause_number, :clause_title, :content,
+                            :clause_type, :page_number, :keywords,
+                            :md_offset, :md_length, 0)"""),
+                {
+                    "doc_id": doc_id,
+                    "clause_number": clause.get("clause_number", ""),
+                    "clause_title": clause.get("title", ""),
+                    "content": clause.get("content", ""),
+                    "clause_type": clause.get("type", "normal"),
+                    "page_number": clause.get("page", 0),
+                    "keywords": json.dumps(clause.get("keywords", []), ensure_ascii=False),
+                    "md_offset": clause.get("md_offset", 0),
+                    "md_length": clause.get("md_length", 0),
+                }
+            )
+            inserted += 1
+        conn.execute(
+            text("UPDATE documents SET md_status = 'done' WHERE id = :id"),
+            {"id": doc_id}
+        )
+        conn.commit()
+        logger.info("Document %d: structured %d clauses from reviewed markdown",
+                     doc_id, inserted)
+        return {"message": f"Structured {inserted} clauses", "total": inserted}
+    finally:
+        conn.close()
 
 
 def check_duplicate(title: str, code: str, file_hash: str) -> dict | None:
@@ -779,12 +633,6 @@ def delete_document(doc_id: int, user: dict = Depends(require_admin)):
         ).fetchall()
         if clause_ids:
             ids = [r.id for r in clause_ids]
-            # Purge from Typesense first
-            for cid in ids:
-                try:
-                    typesense_delete_clause(cid)
-                except Exception:
-                    pass
             placeholders = ", ".join(f":id_{i}" for i in range(len(ids)))
             conn.execute(
                 text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
@@ -817,3 +665,25 @@ def delete_document(doc_id: int, user: dict = Depends(require_admin)):
         shutil.rmtree(page_img_dir, ignore_errors=True)
 
     return {"message": "Document deleted"}
+
+
+@router.post("/{doc_id}/structure")
+async def trigger_structure(doc_id: int, user: dict = Depends(require_admin)):
+    """Trigger DeepSeek structuring on reviewed markdown."""
+    conn = get_connection()
+    row = conn.execute(
+        text("SELECT id, md_status FROM documents WHERE id = :id"),
+        {"id": doc_id}
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if row.md_status != "reviewed":
+        raise HTTPException(status_code=400,
+                            detail=f"Markdown status is '{row.md_status}', expected 'reviewed'")
+    try:
+        result = await structure_document_clauses(doc_id)
+        return result
+    except Exception as e:
+        logger.exception("Structuring failed for doc %d", doc_id)
+        raise HTTPException(status_code=500, detail=str(e))
