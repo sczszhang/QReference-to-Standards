@@ -137,6 +137,14 @@ def process_document(doc_id: int, file_path: str):
 
                     text_blocks = _extract_text_blocks(page)
 
+                    # Skip blank/near-blank pages
+                    total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
+                    if len(text_blocks) < 3 or total_chars < 50:
+                        logger.info("Page %d skipped (blank: %d blocks, %d chars)", page_num, len(text_blocks), total_chars)
+                        conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
+                        conn.commit()
+                        continue
+
                     img_path = str(page_img_dir / f"{page_num}.jpg")
                     paddle_result = process_pdf_page(img_path, page_num)
                     layout_regions = paddle_result.get("layout_regions", [])
@@ -232,7 +240,10 @@ def process_document(doc_id: int, file_path: str):
                     text_blocks = paddle_result.get("text_blocks", [])
                     layout_regions = paddle_result.get("layout_regions", [])
 
-                    if not text_blocks:
+                    # Skip blank/near-blank pages: < 3 blocks or < 50 total chars
+                    total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
+                    if len(text_blocks) < 3 or total_chars < 50:
+                        logger.info("Page %d skipped (blank: %d blocks, %d chars)", page_num, len(text_blocks), total_chars)
                         conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
                         conn.commit()
                         continue
