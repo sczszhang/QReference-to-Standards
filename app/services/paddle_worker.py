@@ -153,9 +153,14 @@ def _is_in_region(y: float, regions: list) -> bool:
     return False
 
 
+def _bbox_contains_point(px: float, py: float, bbox: list) -> bool:
+    """Check if point (px, py) lies within bbox [x1, y1, x2, y2]."""
+    x1, y1, x2, y2 = bbox[0], bbox[1], bbox[2], bbox[3]
+    return x1 <= px <= x2 and y1 <= py <= y2
+
+
 def assemble_page_markdown(page_number: int, text_blocks: list,
-                            layout_regions: list, page_width: int,
-                            page_height: int) -> str:
+                            layout_regions: list) -> str:
     """Assemble OCR text blocks + layout regions into a page-level Markdown string.
 
     Tables are embedded as HTML, formulas as $$ LaTeX $$, and
@@ -172,11 +177,18 @@ def assemble_page_markdown(page_number: int, text_blocks: list,
     # Non-occupied text blocks
     for tb in text_blocks:
         bbox = tb.get("bbox", [0, 0, 0, 0])
-        y = (bbox[1] + bbox[3]) / 2
+        cx = (bbox[0] + bbox[2]) / 2
+        cy = (bbox[1] + bbox[3]) / 2
         text = tb.get("text", "").strip()
         if not text:
             continue
-        if _is_in_region(y, occupied):
+        inside_region = False
+        for lr in layout_regions:
+            if lr["type"] in ("table", "equation", "figure", "image"):
+                if _bbox_contains_point(cx, cy, lr.get("bbox", [0, 0, 0, 0])):
+                    inside_region = True
+                    break
+        if inside_region:
             continue
         elements.append((bbox[1], "text", text))
 
@@ -226,7 +238,6 @@ def process_page(page_path: str, pipelines: dict) -> dict:
     """Process a single page image, return OCR blocks + layout regions."""
     page_num = int(Path(page_path).stem)
     page_img = Image.open(page_path).convert("RGB")
-    pw, ph = page_img.size
 
     # Step 1: Layout detection
     try:
@@ -284,7 +295,7 @@ def process_page(page_path: str, pipelines: dict) -> dict:
 
     # Step 4: Assemble page markdown
     try:
-        page_md = assemble_page_markdown(page_num, text_blocks, layout_regions, pw, ph)
+        page_md = assemble_page_markdown(page_num, text_blocks, layout_regions)
     except Exception:
         page_md = ""
 
