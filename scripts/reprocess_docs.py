@@ -188,7 +188,7 @@ def reprocess(doc_id: int):
 
             figure_regions = [
                 r for r in layout_regions
-                if r["type"] in ("figure", "table", "equation")
+                if r["type"] in ("figure", "table", "equation", "image")
             ]
 
             # ── 保存检测到的图形/表格 ──

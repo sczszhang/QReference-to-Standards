@@ -147,7 +147,7 @@ def process_document(doc_id: int, file_path: str):
 
                     figure_regions = [
                         r for r in layout_regions
-                        if r["type"] in ("figure", "table", "equation")
+                        if r["type"] in ("figure", "table", "equation", "image")
                     ]
 
                     # Process figures
@@ -234,7 +234,7 @@ def process_document(doc_id: int, file_path: str):
 
                     figure_regions = [
                         r for r in layout_regions
-                        if r["type"] in ("figure", "table", "equation")
+                        if r["type"] in ("figure", "table", "equation", "image")
                     ]
 
                     page_figure_ids = {}
