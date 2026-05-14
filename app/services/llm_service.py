@@ -1,7 +1,13 @@
-from typing import List, AsyncGenerator
-import httpx
 import json
+import logging
+import re
+from typing import List, AsyncGenerator, Optional
+
+import httpx
+
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
+
+logger = logging.getLogger(__name__)
 
 
 async def stream_summary(query: str, clause_texts: List[str]) -> AsyncGenerator[str, None]:
@@ -57,3 +63,119 @@ async def stream_summary(query: str, clause_texts: List[str]) -> AsyncGenerator[
                     if data.strip() == "[DONE]":
                         break
                     yield f"data: {data}\n\n"
+
+
+_STRUCTURE_SYSTEM_PROMPT = """你是一个中文规范文档的结构化专家。你的任务是将给定的 Markdown 格式规范文档解析为条款列表。
+
+对于每个条款，你需要提取：
+1. clause_number: 条款编号，如 "5.3.2"
+2. title: 条款标题
+3. content: 条款正文（保留 Markdown 格式，包括表格 HTML 和 LaTeX 公式）
+4. type: 条款类型 — "normal"（正文）、"meta"（前言/范围/引用文件等元数据）、"appendix"（附录）
+5. page: 页码（根据 Markdown 中的注释推断）
+6. keywords: 3-5 个关键词
+
+注意事项：
+- 条款内容应包含该条款下的所有文本、表格和公式
+- 目录、前言、引言等标记为 type=meta
+- 附录标记为 type=appendix
+- 不要遗漏任何条款
+- 输出必须是合法的 JSON 数组，不要包含 Markdown 代码块标记
+
+输出格式：
+[
+  {
+    "clause_number": "5.3.2",
+    "title": "平面控制",
+    "content": "平面控制测量应包括下列内容：...",
+    "type": "normal",
+    "page": 10,
+    "keywords": ["平面控制", "测量", "精度"]
+  }
+]"""
+
+
+async def structure_document(markdown: str) -> List[dict]:
+    """调用 DeepSeek API 将完整文档 Markdown 解析为结构化条款列表。"""
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("DeepSeek API 未配置")
+
+    # Truncate if markdown is too long (DeepSeek V4 Flash supports 128K context)
+    max_md_chars = 80000
+    truncated = markdown[:max_md_chars]
+    if len(markdown) > max_md_chars:
+        logger.warning("Markdown truncated from %d to %d chars", len(markdown), max_md_chars)
+
+    user_prompt = f"请解析以下规范文档 Markdown 为条款 JSON：\n\n{truncated}"
+
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        response = await client.post(
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": [
+                    {"role": "system", "content": _STRUCTURE_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "temperature": 0.05,
+                "max_tokens": 32768,
+            }
+        )
+
+        if response.status_code != 200:
+            error_body = response.text
+            raise RuntimeError(f"DeepSeek API returned {response.status_code}: {error_body[:500]}")
+
+        data = response.json()
+        content = data["choices"][0]["message"]["content"] or ""
+
+        # Parse JSON from response — handle code-block-wrapped responses
+        json_str = content.strip()
+        if json_str.startswith("```"):
+            json_str = re.sub(r'^```(?:json)?\s*', '', json_str)
+            json_str = re.sub(r'\s*```$', '', json_str)
+
+        clauses = json.loads(json_str)
+        if not isinstance(clauses, list):
+            raise ValueError(f"Expected JSON array, got {type(clauses).__name__}")
+
+        logger.info("DeepSeek structured %d clauses from document", len(clauses))
+        return clauses
+
+
+def compute_md_offsets(clauses: List[dict], content_md: str) -> List[dict]:
+    """Compute md_offset and md_length for each clause by locating its content
+    in the full document markdown. Returns a new list with offsets populated."""
+    result = []
+    for clause in clauses:
+        content = clause.get("content", "")
+        if not content:
+            clause["md_offset"] = 0
+            clause["md_length"] = 0
+            result.append(clause)
+            continue
+
+        # Use first 80 chars as fingerprint
+        fingerprint = content[:80]
+        offset = content_md.find(fingerprint)
+        if offset >= 0:
+            clause["md_offset"] = offset
+            clause["md_length"] = len(content)
+        else:
+            # Fallback: try clause title
+            title = clause.get("title", "")
+            if title:
+                offset = content_md.find(title)
+            if offset >= 0:
+                clause["md_offset"] = offset
+                clause["md_length"] = len(content)
+            else:
+                clause["md_offset"] = 0
+                clause["md_length"] = 0
+
+        result.append(clause)
+    return result
