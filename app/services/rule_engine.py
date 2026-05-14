@@ -60,10 +60,14 @@ def normalize_text(text: str) -> str:
 _SENTENCE_END = re.compile(r'[。！？；](?:[""」』\)）])?$')
 
 _CLAUSE_PATTERNS = [
-    re.compile(r'^(\d+(?:\.\d+){2,})(?:\s+(\S.*))?$'),
-    re.compile(r'^(\d+\.\d+)\s+(\S.*)$'),
+    # Multi-level: 5.3.2.1  or  5.3.2.1 标题文字
+    re.compile(r'^(\d+(?:\.\d+){2,})(?:\s+([一-鿿\w].*))?$'),
+    # Two-level: 5.3 标题(必须以中文开头，过滤掉表格数据行如"0.1 1:500 0.05")
+    re.compile(r'^(\d+\.\d+)\s+([一-鿿][一-鿿\w\s]*)$'),
+    # 第X条
     re.compile(r'^第(\d+(?:\.\d+)*)条[：\s]*(.*)$'),
     re.compile(r'^(第[一二三四五六七八九十百千\d]+条)[：\s]*(.*)$'),
+    # Appendix: A.1
     re.compile(r'^([A-Z]\.\d+)[：\s]+(.*)$'),
     re.compile(r'^附录\s*([A-Z])'),
     re.compile(r'^(前言|范围|规范性引用文件|术语和定义|总则)\s*$'),
