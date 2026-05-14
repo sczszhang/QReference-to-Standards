@@ -1106,4 +1106,179 @@ async function initAdminPage() {
   loadDocuments();
   loadUsers();
   loadFeedbacks();
+  initReviewModule();
+}
+
+// ── Clause Review ──
+
+let reviewState = { docId: null, clauses: [], currentIndex: 0, zoomLevel: 1 };
+
+function initReviewModule() {
+  const docSelect = document.getElementById('review-doc-select');
+  const pageFilter = document.getElementById('review-page-filter');
+  const statusFilter = document.getElementById('review-status-filter');
+  const saveBtn = document.getElementById('review-save-btn');
+  const prevBtn = document.getElementById('review-prev-btn');
+  const nextBtn = document.getElementById('review-next-btn');
+
+  if (!docSelect) return;  // not on admin page
+
+  docSelect.addEventListener('change', e => {
+    if (e.target.value) openReviewDocument(parseInt(e.target.value));
+  });
+
+  pageFilter.addEventListener('change', e => {
+    const pg = parseInt(e.target.value);
+    if (pg && reviewState.clauses.length) {
+      const idx = reviewState.clauses.findIndex(c => c.page_number >= pg);
+      if (idx >= 0) loadReviewClause(idx);
+    }
+  });
+
+  statusFilter.addEventListener('change', e => {
+    if (reviewState.docId) {
+      api.get(`/api/documents/${reviewState.docId}/clauses?limit=500&status=${e.target.value}`)
+        .then(r => r.json()).then(data => {
+          reviewState.clauses = data.items;
+          reviewState.currentIndex = 0;
+          renderClauseList();
+          if (data.items.length) loadReviewClause(0);
+        });
+    }
+  });
+
+  saveBtn.addEventListener('click', saveReviewClause);
+  prevBtn.addEventListener('click', () => reviewNav(-1));
+  nextBtn.addEventListener('click', () => reviewNav(1));
+  document.getElementById('review-zoom-in').addEventListener('click', () => reviewZoom(0.25));
+  document.getElementById('review-zoom-out').addEventListener('click', () => reviewZoom(-0.25));
+  document.getElementById('review-zoom-reset').addEventListener('click', () => { reviewState.zoomLevel = 1; document.getElementById('review-page-image').style.transform = 'scale(1)'; });
+
+  document.addEventListener('keydown', e => {
+    const tab = document.getElementById('tab-review');
+    if (!tab || !tab.classList.contains('active')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); saveReviewClause(); }
+    if (e.key === 'ArrowLeft' && !e.target.closest('input,textarea')) reviewNav(-1);
+    if (e.key === 'ArrowRight' && !e.target.closest('input,textarea')) reviewNav(1);
+  });
+
+  document.querySelector('[data-tab="review"]')?.addEventListener('click', loadReviewDocs);
+}
+
+async function loadReviewDocs() {
+  const resp = await api.get('/api/documents');
+  if (!resp.ok) return;
+  const data = await resp.json();
+  const sel = document.getElementById('review-doc-select');
+  sel.innerHTML = '<option value="">请选择规范...</option>';
+  for (const doc of data.documents || []) {
+    if (doc.status === 'done') {
+      sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+    }
+  }
+}
+
+async function openReviewDocument(docId) {
+  reviewState.docId = docId;
+  reviewState.currentIndex = 0;
+  reviewState.zoomLevel = 1;
+
+  const resp = await api.get(`/api/documents/${docId}/clauses?limit=500`);
+  if (!resp.ok) return;
+  const data = await resp.json();
+  reviewState.clauses = data.items;
+
+  const statsResp = await api.get(`/api/documents/${docId}/clauses/stats`);
+  if (statsResp.ok) {
+    const stats = await statsResp.json();
+    document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
+  }
+
+  renderClauseList();
+  if (reviewState.clauses.length) loadReviewClause(0);
+}
+
+function renderClauseList() {
+  const container = document.getElementById('review-clause-list');
+  let html = '';
+  for (let i = 0; i < reviewState.clauses.length; i++) {
+    const c = reviewState.clauses[i];
+    const cls = ['review-clause-item',
+      i === reviewState.currentIndex ? 'current' : '',
+      c.is_corrected ? 'corrected' : ''].filter(Boolean).join(' ');
+    html += `<div class="${cls}" data-index="${i}" title="pg${c.page_number} ${c.clause_number}">${c.page_number}</div>`;
+  }
+  container.innerHTML = html;
+  container.querySelectorAll('.review-clause-item').forEach(el => {
+    el.addEventListener('click', () => loadReviewClause(parseInt(el.dataset.index)));
+  });
+}
+
+function loadReviewClause(index) {
+  reviewState.currentIndex = index;
+  const c = reviewState.clauses[index];
+  if (!c) return;
+
+  const img = document.getElementById('review-page-image');
+  img.src = `/api/documents/${reviewState.docId}/page/${c.page_number}?t=${Date.now()}`;
+  img.style.transform = `scale(${reviewState.zoomLevel})`;
+
+  document.getElementById('review-clause-label').textContent = `条款 #${c.id}`;
+  document.getElementById('review-clause-number').value = c.clause_number || '';
+  document.getElementById('review-clause-title').value = c.clause_title || '';
+  document.getElementById('review-content').value = c.content || '';
+  document.getElementById('review-clause-type').value = c.clause_type || 'normal';
+  document.getElementById('review-page-number').value = c.page_number || '';
+  document.getElementById('review-keywords').value = c.keywords || '';
+  document.getElementById('review-chapter-title').value = c.chapter_title || '';
+  document.getElementById('review-corrected-badge').style.display = c.is_corrected ? 'inline' : 'none';
+  document.getElementById('review-progress').textContent = `第 ${index + 1} / ${reviewState.clauses.length} 条`;
+  document.getElementById('review-prev-btn').disabled = index === 0;
+  document.getElementById('review-next-btn').disabled = index >= reviewState.clauses.length - 1;
+
+  renderClauseList();
+}
+
+async function saveReviewClause() {
+  const c = reviewState.clauses[reviewState.currentIndex];
+  if (!c) return;
+
+  const body = {
+    clause_number: document.getElementById('review-clause-number').value,
+    clause_title: document.getElementById('review-clause-title').value,
+    content: document.getElementById('review-content').value,
+    clause_type: document.getElementById('review-clause-type').value,
+    page_number: parseInt(document.getElementById('review-page-number').value) || c.page_number,
+    keywords: document.getElementById('review-keywords').value,
+    chapter_title: document.getElementById('review-chapter-title').value,
+    is_corrected: true,
+  };
+
+  const resp = await api.put(`/api/documents/clauses/${c.id}`, body);
+  if (resp.ok) {
+    c.is_corrected = true;
+    Object.assign(c, body);
+    loadReviewClause(reviewState.currentIndex);
+    showToast('保存成功', 'success');
+    const statsResp = await api.get(`/api/documents/${reviewState.docId}/clauses/stats`);
+    if (statsResp.ok) {
+      const stats = await statsResp.json();
+      document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
+    }
+    if (reviewState.currentIndex < reviewState.clauses.length - 1) {
+      setTimeout(() => loadReviewClause(reviewState.currentIndex + 1), 300);
+    }
+  } else {
+    showToast('保存失败', 'error');
+  }
+}
+
+function reviewNav(direction) {
+  const newIdx = reviewState.currentIndex + direction;
+  if (newIdx >= 0 && newIdx < reviewState.clauses.length) loadReviewClause(newIdx);
+}
+
+function reviewZoom(factor) {
+  reviewState.zoomLevel = Math.max(0.5, Math.min(3, reviewState.zoomLevel + factor));
+  document.getElementById('review-page-image').style.transform = `scale(${reviewState.zoomLevel})`;
 }
