@@ -160,3 +160,7 @@ class ClauseUpdateRequest(BaseModel):
     keywords: str | None = None
     chapter_title: str | None = None
     is_corrected: bool | None = None
+
+
+class MdUpdateRequest(BaseModel):
+    content_md: str

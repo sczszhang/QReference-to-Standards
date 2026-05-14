@@ -1116,6 +1116,7 @@ async function initAdminPage() {
   loadUsers();
   loadFeedbacks();
   initReviewModule();
+  initMdReviewModule();
 }
 
 // ── Clause Review ──
@@ -1342,4 +1343,207 @@ function reviewNav(direction) {
 function reviewZoom(factor) {
   reviewState.zoomLevel = Math.max(0.5, Math.min(3, reviewState.zoomLevel + factor));
   document.getElementById('review-page-image').style.transform = `scale(${reviewState.zoomLevel})`;
+}
+
+// ── Markdown Review ──
+
+let mdReviewState = { docId: null, pages: [], currentPage: 1, totalPages: 0, mdContent: {} };
+
+function initMdReviewModule() {
+    const docSelect = document.getElementById('mdreview-doc-select');
+    const editToggle = document.getElementById('mdreview-edit-toggle');
+    const savePage = document.getElementById('mdreview-save-page');
+    const completeBtn = document.getElementById('mdreview-complete');
+    const prevPage = document.getElementById('mdreview-page-prev');
+    const nextPage = document.getElementById('mdreview-page-next');
+
+    if (!docSelect) return;
+
+    docSelect.addEventListener('change', e => {
+        if (e.target.value) openMdReviewDocument(parseInt(e.target.value));
+    });
+    editToggle.addEventListener('click', toggleMdReviewEditor);
+    savePage.addEventListener('click', saveMdReviewPage);
+    completeBtn.addEventListener('click', completeMdReview);
+    prevPage.addEventListener('click', () => mdReviewNav(-1));
+    nextPage.addEventListener('click', () => mdReviewNav(1));
+
+    document.querySelector('[data-tab="mdreview"]')?.addEventListener('click', loadMdReviewDocs);
+}
+
+async function loadMdReviewDocs() {
+    try {
+        const data = await API.get('/api/documents');
+        const sel = document.getElementById('mdreview-doc-select');
+        sel.innerHTML = '<option value="">请选择待审核规范...</option>';
+        for (const doc of data.documents || []) {
+            if (doc.status === 'done') {
+                sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+            }
+        }
+        if (mdReviewState.docId) {
+            updateMdReviewStatus(mdReviewState.docId);
+        }
+    } catch (e) {
+        console.error('loadMdReviewDocs:', e);
+    }
+}
+
+async function updateMdReviewStatus(docId) {
+    try {
+        const doc = await API.get(`/api/documents/${docId}`);
+        const statusEl = document.getElementById('mdreview-status');
+        const statusMap = { pending: '待审核', reviewed: '已审核(待结构化)', done: '已完成' };
+        statusEl.textContent = `状态: ${statusMap[doc.md_status] || doc.md_status || '未知'}`;
+    } catch (e) { /* ignore */ }
+}
+
+async function openMdReviewDocument(docId) {
+    mdReviewState.docId = docId;
+    mdReviewState.currentPage = 1;
+    mdReviewState.mdContent = {};
+
+    try {
+        const doc = await API.get(`/api/documents/${docId}`);
+        const contentMd = doc.content_md || '';
+        if (!contentMd) {
+            showToast('该文档没有 Markdown 内容', 'error');
+            document.getElementById('mdreview-main').style.display = 'none';
+            return;
+        }
+
+        // Parse pages from markdown using <!-- page=N --> markers
+        const pageRegex = /<!-- page=(\d+) -->/g;
+        const pages = [];
+        let lastIndex = 0;
+        let lastPageNum = 1;
+        let match;
+
+        while ((match = pageRegex.exec(contentMd)) !== null) {
+            if (lastIndex < match.index) {
+                pages.push({ page: lastPageNum, content: contentMd.substring(lastIndex, match.index).trim() });
+            }
+            lastPageNum = parseInt(match[1]);
+            lastIndex = match.index;
+        }
+        if (lastIndex < contentMd.length) {
+            pages.push({ page: lastPageNum, content: contentMd.substring(lastIndex).trim() });
+        }
+
+        if (pages.length === 0) {
+            pages.push({ page: 1, content: contentMd.trim() });
+        }
+
+        mdReviewState.pages = pages;
+        mdReviewState.totalPages = pages.length;
+        document.getElementById('mdreview-main').style.display = 'flex';
+        loadMdReviewPage(1);
+        updateMdReviewStatus(docId);
+    } catch (e) {
+        console.error('openMdReviewDocument:', e);
+        showToast('加载失败: ' + (e.message || '未知错误'), 'error');
+    }
+}
+
+function loadMdReviewPage(pageNum) {
+    const page = mdReviewState.pages.find(p => p.page === pageNum);
+    if (!page) return;
+
+    mdReviewState.currentPage = pageNum;
+
+    const img = document.getElementById('mdreview-page-image');
+    img.src = `/api/documents/${mdReviewState.docId}/page/${pageNum}?t=${Date.now()}`;
+
+    const content = mdReviewState.mdContent[pageNum] !== undefined
+        ? mdReviewState.mdContent[pageNum] : page.content;
+
+    const preview = document.getElementById('mdreview-preview');
+    if (typeof renderMarkdown === 'function') {
+        preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
+    } else {
+        preview.textContent = content;
+    }
+
+    const editor = document.getElementById('mdreview-editor');
+    editor.value = content;
+
+    preview.style.display = 'block';
+    editor.style.display = 'none';
+    document.getElementById('mdreview-edit-toggle').textContent = '编辑 Markdown';
+
+    document.getElementById('mdreview-page-info').textContent =
+        `第 ${pageNum} / ${mdReviewState.totalPages} 页`;
+    document.getElementById('mdreview-page-prev').disabled = pageNum <= 1;
+    document.getElementById('mdreview-page-next').disabled = pageNum >= mdReviewState.totalPages;
+}
+
+function toggleMdReviewEditor() {
+    const preview = document.getElementById('mdreview-preview');
+    const editor = document.getElementById('mdreview-editor');
+    const btn = document.getElementById('mdreview-edit-toggle');
+
+    if (editor.style.display === 'none') {
+        preview.style.display = 'none';
+        editor.style.display = 'block';
+        btn.textContent = '预览';
+    } else {
+        const content = editor.value;
+        if (typeof renderMarkdown === 'function') {
+            preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
+        } else {
+            preview.textContent = content;
+        }
+        preview.style.display = 'block';
+        editor.style.display = 'none';
+        btn.textContent = '编辑 Markdown';
+    }
+}
+
+function saveMdReviewPage() {
+    const pageNum = mdReviewState.currentPage;
+    const editor = document.getElementById('mdreview-editor');
+    const content = editor.value;
+
+    mdReviewState.mdContent[pageNum] = content;
+
+    const preview = document.getElementById('mdreview-preview');
+    if (typeof renderMarkdown === 'function') {
+        preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
+    } else {
+        preview.textContent = content;
+    }
+    preview.style.display = 'block';
+    document.getElementById('mdreview-editor').style.display = 'none';
+    document.getElementById('mdreview-edit-toggle').textContent = '编辑 Markdown';
+
+    showToast('本页已保存（本地）', 'success');
+}
+
+async function completeMdReview() {
+    if (!confirm('确认 Markdown 审核完成？这将触发 DeepSeek 结构化处理，将 Markdown 解析为条款。')) return;
+
+    let pages = mdReviewState.pages;
+    let fullMd = '';
+    for (const p of pages) {
+        const content = mdReviewState.mdContent[p.page] !== undefined
+            ? mdReviewState.mdContent[p.page] : p.content;
+        if (fullMd) fullMd += '\n\n---\n\n';
+        fullMd += `<!-- page=${p.page} -->\n\n${content}`;
+    }
+
+    try {
+        await API.put(`/api/documents/${mdReviewState.docId}/md`, { content_md: fullMd });
+        const result = await API.post(`/api/documents/${mdReviewState.docId}/structure`);
+        showToast(`结构化完成，共 ${result.total} 条条款`, 'success');
+        updateMdReviewStatus(mdReviewState.docId);
+    } catch (e) {
+        showToast('操作失败: ' + (e.message || '未知错误'), 'error');
+    }
+}
+
+function mdReviewNav(direction) {
+    const newPage = mdReviewState.currentPage + direction;
+    if (newPage >= 1 && newPage <= mdReviewState.totalPages) {
+        loadMdReviewPage(newPage);
+    }
 }

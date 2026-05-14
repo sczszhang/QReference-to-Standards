@@ -435,7 +435,7 @@ def get_figure_image(doc_id: int, figure_id: int, user: dict = Depends(optional_
 
 # ── Clause Review / Audit (Admin) ──
 
-from app.schemas.schemas import ClauseUpdateRequest
+from app.schemas.schemas import ClauseUpdateRequest, MdUpdateRequest
 
 
 @router.get("/{doc_id}/clauses")
@@ -687,3 +687,23 @@ async def trigger_structure(doc_id: int, user: dict = Depends(require_admin)):
     except Exception as e:
         logger.exception("Structuring failed for doc %d", doc_id)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.put("/{doc_id}/md")
+def update_document_markdown(doc_id: int, req: MdUpdateRequest, user: dict = Depends(require_admin)):
+    """Save reviewed markdown to document and set md_status='reviewed'."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        conn.execute(
+            text("UPDATE documents SET content_md = :md, md_status = 'reviewed' WHERE id = :id"),
+            {"md": req.content_md, "id": doc_id}
+        )
+        conn.commit()
+        return {"message": "Markdown saved and marked as reviewed"}
+    finally:
+        conn.close()
