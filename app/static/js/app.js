@@ -223,6 +223,13 @@ async function initSearchPage() {
       });
     });
 
+    // Figure image click-to-expand
+    resultsContainer.querySelectorAll('.result-figure').forEach(img => {
+      img.addEventListener('click', () => {
+        img.classList.toggle('expanded');
+      });
+    });
+
     // Feedback link click handler
     resultsContainer.querySelectorAll('.feedback-link').forEach((link, index) => {
       link.addEventListener('click', async (e) => {

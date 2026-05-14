@@ -1739,12 +1739,17 @@ a:hover { color: var(--accent-soft); }
 /* ── Result Figures ── */
 .result-figure {
   max-width: 100%;
-  max-height: 400px;
+  max-height: 600px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   margin: 12px 0;
   display: block;
   object-fit: contain;
+  cursor: pointer;
+  transition: max-height 0.3s ease;
+}
+.result-figure.expanded {
+  max-height: none;
 }
 
 /* ── Markdown Tables ── */
