@@ -1801,6 +1801,57 @@ a:hover { color: var(--accent-soft); }
   border-radius: 0;
 }
 
+/* ── Result Figures (in search results) ── */
+.result-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+.result-figure-item {
+  position: relative;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  max-width: 200px;
+}
+.result-figure-badge {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 3px;
+  color: #fff;
+  z-index: 1;
+  pointer-events: none;
+}
+.result-figure-item--table .result-figure-badge { background: #6366f1; }
+.result-figure-item--figure .result-figure-badge { background: #10b981; }
+.result-figure-item--equation .result-figure-badge { background: #f59e0b; }
+.result-figure-thumb {
+  display: block;
+  width: 100%;
+  max-height: 120px;
+  object-fit: cover;
+  cursor: pointer;
+  transition: max-height 0.3s ease;
+}
+.result-figure-thumb.expanded {
+  max-height: none;
+}
+.result-figure-caption {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 4px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ── Markdown Tables ── */
 .result-content table {
   width: 100%;

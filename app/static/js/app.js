@@ -165,6 +165,22 @@ async function initSearchPage() {
     }
   }
 
+  function renderFigures(figures, docId) {
+    if (!figures || figures.length === 0) return '';
+    const typeLabels = { table: '表格', figure: '图片', equation: '公式' };
+    let html = '<div class="result-figures">';
+    for (const fig of figures) {
+      const label = typeLabels[fig.figure_type] || fig.figure_type || '图表';
+      html += `<div class="result-figure-item result-figure-item--${fig.figure_type}">
+        <span class="result-figure-badge">${escapeHtml(label)}</span>
+        <img src="/api/documents/${docId}/figure/${fig.id}" alt="${escapeHtml(fig.caption || label)}" loading="lazy" class="result-figure-thumb" onclick="this.classList.toggle('expanded')">
+        ${fig.caption ? `<span class="result-figure-caption">${escapeHtml(fig.caption)}</span>` : ''}
+      </div>`;
+    }
+    html += '</div>';
+    return html;
+  }
+
   function renderResults(data, query) {
     if (data.total === 0) {
       resultsContainer.innerHTML = '<div class="empty-state"><div class="empty-icon"></div><p>未找到相关条款</p><p class="empty-sub">试试更换关键词搜索</p></div>';
@@ -190,6 +206,7 @@ async function initSearchPage() {
             </div>
           </div>
           <div class="result-content">${bodyHtml}</div>
+          ${renderFigures(item.figures, item.doc_id)}
           <div class="result-meta">
             <span class="page-indicator">第 ${item.page_number || '-'} 页</span>
             ${item.page_number && item.doc_id ? '<span class="preview-link">查看原图 →</span>' : ''}
