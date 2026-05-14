@@ -130,7 +130,8 @@ def search_similar(query: str, top_k: int = TOP_K, doc_id: Optional[int] = None)
                            d.title as doc_title, d.code as doc_code
                     FROM clauses c
                     JOIN documents d ON c.doc_id = d.id
-                    WHERE c.id IN ({placeholders})"""),
+                    WHERE c.id IN ({placeholders})
+                      AND (c.clause_type IS NULL OR c.clause_type NOT IN ('meta', 'appendix'))"""),
             params
         ).fetchall()
 
@@ -259,14 +260,31 @@ _NOISE_RE = re.compile(
     r'GB/T \d+[\s\S]{0,30})$'
 )
 
+# Clauses without a clause number that contain only section/header boilerplate
+_META_RE = re.compile(
+    r'^(?:前\s*言|引\s*言|目\s*次|範\s*圍|范\s*围|'
+    r'规范性引用文件|术语和定义|参考文獻|参考文\s*献|'
+    r'\d+\s*(?:\.\s*)?(?:范围|规范性引用文件|术语和定义|通则|总则))'
+)
+
+
 def _is_noise_content(clause_number: str | None, content: str) -> bool:
     """Check if a clause is cover-page / page-header noise rather than real content."""
     if clause_number and clause_number.strip():
         return False  # has a clause number → real content
     if not content or len(content.strip()) < 30:
         return True   # too short with no clause number → noise
-    if _NOISE_RE.search(content.strip()):
+    stripped = content.strip()
+    if _NOISE_RE.search(stripped):
         return True   # matches standard-number boilerplate patterns
+    if _META_RE.match(stripped):
+        return True   # TOC / foreword / scope / references without clause number
+    # TOC with multiple numbered entries (e.g. "1 范围...\n2 规范性引用文件...")
+    toc_lines = [l for l in stripped.split('\n') if l.strip()]
+    if len(toc_lines) >= 4:
+        numbered = sum(1 for l in toc_lines if re.match(r'^[\d.]+(?:\s+[A-Za-z一-鿿])|^[A-Z]\.\d+', l.strip()))
+        if numbered >= len(toc_lines) * 0.5:
+            return True   # looks like a table of contents
     return False
 
 
