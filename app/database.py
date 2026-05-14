@@ -204,10 +204,14 @@ def _ensure_columns():
             ("md_length", "INT DEFAULT NULL"),
         ]:
             if col_name not in clauses_cols:
-                conn.execute(sa_text(
-                    f"ALTER TABLE clauses ADD COLUMN {col_name} {col_def}"
-                ))
-                conn.commit()
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE clauses ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on clauses: %s", col_name, e)
+                    conn.rollback()
     finally:
         conn.close()
 
@@ -241,10 +245,14 @@ def _ensure_columns():
             ("md_status", "VARCHAR(20) DEFAULT 'pending'"),
         ]:
             if col_name not in doc_cols:
-                conn.execute(sa_text(
-                    f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
-                ))
-                conn.commit()
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on documents: %s", col_name, e)
+                    conn.rollback()
     finally:
         conn.close()
 
