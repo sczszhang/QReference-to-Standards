@@ -200,13 +200,11 @@ def assemble_page_markdown(page_number: int, text_blocks: list,
     elements.sort(key=lambda e: e[0])
 
     # Deduplicate adjacent same-text entries
-    seen = set()
     unique: list = []
     for y1, cat, content in elements:
         key = (cat, content[:80])
-        if key in seen:
+        if unique and unique[-1][0] == cat and unique[-1][1][:80] == content[:80]:
             continue
-        seen.add(key)
         unique.append((cat, content))
 
     # Build Markdown
