@@ -194,6 +194,23 @@ def _ensure_columns():
     finally:
         conn.close()
 
+    # ── clauses: md_offset, md_length ──
+    inspector = inspect(engine)
+    clauses_cols = [col["name"] for col in inspector.get_columns("clauses")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("md_offset", "INT DEFAULT NULL"),
+            ("md_length", "INT DEFAULT NULL"),
+        ]:
+            if col_name not in clauses_cols:
+                conn.execute(sa_text(
+                    f"ALTER TABLE clauses ADD COLUMN {col_name} {col_def}"
+                ))
+                conn.commit()
+    finally:
+        conn.close()
+
     # ── documents: file_hash, pages_total, pages_processed ──
     doc_cols = [col["name"] for col in inspector.get_columns("documents")]
     conn = get_connection()
@@ -212,6 +229,22 @@ def _ensure_columns():
                 except Exception as e:
                     logger.warning("Failed to add column %s on documents: %s", col_name, e)
                     conn.rollback()
+    finally:
+        conn.close()
+
+    # ── documents: content_md, md_status ──
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("content_md", "TEXT"),
+            ("md_status", "VARCHAR(20) DEFAULT 'pending'"),
+        ]:
+            if col_name not in doc_cols:
+                conn.execute(sa_text(
+                    f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
+                ))
+                conn.commit()
     finally:
         conn.close()
 

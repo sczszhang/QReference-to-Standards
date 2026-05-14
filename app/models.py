@@ -23,6 +23,8 @@ class Document:
     page_count: int
     status: str  # 'pending' | 'processing' | 'done' | 'failed'
     created_at: datetime
+    content_md: Optional[str] = None
+    md_status: str = "pending"
 
 
 @dataclass
@@ -42,6 +44,8 @@ class Clause:
     page_number: Optional[int] = None
     is_corrected: int = 0
     created_at: Optional[str] = None
+    md_offset: Optional[int] = None
+    md_length: Optional[int] = None
 
 
 @dataclass
