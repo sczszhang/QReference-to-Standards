@@ -277,8 +277,16 @@ def _is_noise_content(clause_number: str | None, content: str) -> bool:
     stripped = content.strip()
     if _NOISE_RE.search(stripped):
         return True   # matches standard-number boilerplate patterns
-    if _META_RE.match(stripped):
-        return True   # TOC / foreword / scope / references without clause number
+    # Check first 3 lines for meta section markers
+    top_lines = stripped.split('\n')[:3]
+    for line in top_lines:
+        if _META_RE.match(line.strip()):
+            return True   # TOC / foreword / scope / references
+    # If content starts with standard code and immediately contains meta section
+    if len(top_lines) >= 2:
+        first_two = ' '.join(l.strip() for l in top_lines[:2])
+        if _NOISE_RE.search(first_two):
+            return True
     # TOC with multiple numbered entries (e.g. "1 范围...\n2 规范性引用文件...")
     toc_lines = [l for l in stripped.split('\n') if l.strip()]
     if len(toc_lines) >= 4:
