@@ -138,9 +138,97 @@ def _parse_layout_result(raw):
     return regions
 
 
+def _markdown_escape(text: str) -> str:
+    """Escape special Markdown characters in plain text."""
+    text = text.replace('|', '\\|')
+    return text
+
+
+def _is_in_region(y: float, regions: list) -> bool:
+    """Check if a y-coordinate falls within any occupied region (table/equation/figure)."""
+    for rtype, bbox in regions:
+        y1, y2 = bbox[1], bbox[3]
+        if y1 <= y <= y2:
+            return True
+    return False
+
+
+def assemble_page_markdown(page_number: int, text_blocks: list,
+                            layout_regions: list, page_width: int,
+                            page_height: int) -> str:
+    """Assemble OCR text blocks + layout regions into a page-level Markdown string.
+
+    Tables are embedded as HTML, formulas as $$ LaTeX $$, and
+    non-occupied text flows naturally in reading order.
+    """
+    # Identify occupied regions (skip text inside these)
+    occupied = []
+    for lr in layout_regions:
+        if lr["type"] in ("table", "equation", "figure", "image"):
+            occupied.append((lr["type"], lr["bbox"]))
+
+    elements = []  # (y1, category, content)
+
+    # Non-occupied text blocks
+    for tb in text_blocks:
+        bbox = tb.get("bbox", [0, 0, 0, 0])
+        y = (bbox[1] + bbox[3]) / 2
+        text = tb.get("text", "").strip()
+        if not text:
+            continue
+        if _is_in_region(y, occupied):
+            continue
+        elements.append((bbox[1], "text", text))
+
+    # Layout regions with structured content
+    for lr in layout_regions:
+        rtype = lr["type"]
+        bbox = lr.get("bbox", [0, 0, 0, 0])
+        y1 = bbox[1]
+        content = lr.get("content", "")
+
+        if rtype == "table" and content and "<table" in content:
+            elements.append((y1, "table", content))
+        elif rtype == "equation" and content:
+            clean = content.strip().strip("$")
+            elements.append((y1, "formula", f"$$\n{clean}\n$$"))
+        elif rtype in ("figure", "image"):
+            elements.append((y1, "figure",
+                             f"![page{page_number} figure](figure://{page_number})"))
+
+    # Sort by vertical position
+    elements.sort(key=lambda e: e[0])
+
+    # Deduplicate adjacent same-text entries
+    seen = set()
+    unique: list = []
+    for y1, cat, content in elements:
+        key = (cat, content[:80])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((cat, content))
+
+    # Build Markdown
+    parts = []
+    for cat, content in unique:
+        if cat == "text":
+            parts.append(_markdown_escape(content))
+        elif cat == "table":
+            parts.append(content)
+        elif cat == "formula":
+            parts.append(content)
+        elif cat == "figure":
+            parts.append(content)
+
+    return "\n\n".join(parts)
+
+
 def process_page(page_path: str, pipelines: dict) -> dict:
     """Process a single page image, return OCR blocks + layout regions."""
     page_num = int(Path(page_path).stem)
+    page_img = Image.open(page_path).convert("RGB")
+    pw, ph = page_img.size
 
     # Step 1: Layout detection
     try:
@@ -157,7 +245,6 @@ def process_page(page_path: str, pipelines: dict) -> dict:
         text_blocks = []
 
     # Step 3: Table / Formula recognition for relevant layout regions
-    page_img = Image.open(page_path).convert("RGB")
     table_idx = 0
     for region in layout_regions:
         rtype = region["type"]
@@ -197,10 +284,17 @@ def process_page(page_path: str, pipelines: dict) -> dict:
             except Exception:
                 region["type"] = "equation"
 
+    # Step 4: Assemble page markdown
+    try:
+        page_md = assemble_page_markdown(page_num, text_blocks, layout_regions, pw, ph)
+    except Exception:
+        page_md = ""
+
     return {
         "page_number": page_num,
         "text_blocks": text_blocks,
         "layout_regions": layout_regions,
+        "page_markdown": page_md,
         "error": None,
     }
 
