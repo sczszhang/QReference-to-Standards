@@ -1219,7 +1219,7 @@ function renderClauseList() {
     const cls = ['review-clause-item',
       i === reviewState.currentIndex ? 'current' : '',
       c.is_corrected ? 'corrected' : ''].filter(Boolean).join(' ');
-    html += `<div class="${cls}" data-index="${i}" title="pg${c.page_number} ${c.clause_number}">${c.page_number}</div>`;
+    html += `<div class="${cls}" data-index="${i}" title="pg${c.page_number} ${c.clause_number || '无编号'}">${i + 1}</div>`;
   }
   container.innerHTML = html;
   container.querySelectorAll('.review-clause-item').forEach(el => {
@@ -1245,7 +1245,8 @@ function loadReviewClause(index) {
   document.getElementById('review-keywords').value = c.keywords || '';
   document.getElementById('review-chapter-title').value = c.chapter_title || '';
   document.getElementById('review-corrected-badge').style.display = c.is_corrected ? 'inline' : 'none';
-  document.getElementById('review-progress').textContent = `第 ${index + 1} / ${reviewState.clauses.length} 条`;
+  const pg = c.page_number || '?';
+  document.getElementById('review-progress').textContent = `第 ${index + 1} / ${reviewState.clauses.length} 条（第 ${pg} 页）`;
   document.getElementById('review-prev-btn').disabled = index === 0;
   document.getElementById('review-next-btn').disabled = index >= reviewState.clauses.length - 1;
 
