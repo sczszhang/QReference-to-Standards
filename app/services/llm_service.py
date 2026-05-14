@@ -95,7 +95,7 @@ _STRUCTURE_SYSTEM_PROMPT = """你是一个中文规范文档的结构化专家�
 ]"""
 
 
-async def structure_document(markdown: str) -> List[dict]:
+async def structure_document(markdown: str, max_retries: int = 2) -> List[dict]:
     """调用 DeepSeek API 将完整文档 Markdown 解析为结构化条款列表。"""
     if not DEEPSEEK_API_KEY:
         raise RuntimeError("DeepSeek API 未配置")
@@ -108,43 +108,56 @@ async def structure_document(markdown: str) -> List[dict]:
 
     user_prompt = f"请解析以下规范文档 Markdown 为条款 JSON：\n\n{truncated}"
 
-    async with httpx.AsyncClient(timeout=180.0) as client:
-        response = await client.post(
-            f"{DEEPSEEK_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": DEEPSEEK_MODEL,
-                "messages": [
-                    {"role": "system", "content": _STRUCTURE_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                "temperature": 0.05,
-                "max_tokens": 32768,
-            }
-        )
+    last_error = None
+    for attempt in range(max_retries + 1):
+        if attempt > 0:
+            logger.info("Retrying structure_document (attempt %d/%d)", attempt + 1, max_retries + 1)
 
-        if response.status_code != 200:
-            error_body = response.text
-            raise RuntimeError(f"DeepSeek API returned {response.status_code}: {error_body[:500]}")
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                response = await client.post(
+                    f"{DEEPSEEK_BASE_URL}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "model": DEEPSEEK_MODEL,
+                        "messages": [
+                            {"role": "system", "content": _STRUCTURE_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_prompt}
+                        ],
+                        "temperature": 0.05,
+                        "max_tokens": 32768,
+                    }
+                )
 
-        data = response.json()
-        content = data["choices"][0]["message"]["content"] or ""
+                if response.status_code != 200:
+                    error_body = response.text
+                    raise RuntimeError(f"DeepSeek API returned {response.status_code}: {error_body[:500]}")
 
-        # Parse JSON from response — handle code-block-wrapped responses
-        json_str = content.strip()
-        if json_str.startswith("```"):
-            json_str = re.sub(r'^```(?:json)?\s*', '', json_str)
-            json_str = re.sub(r'\s*```$', '', json_str)
+                data = response.json()
+                content = data["choices"][0]["message"]["content"] or ""
 
-        clauses = json.loads(json_str)
-        if not isinstance(clauses, list):
-            raise ValueError(f"Expected JSON array, got {type(clauses).__name__}")
+                # Parse JSON from response — handle code-block-wrapped responses
+                json_str = content.strip()
+                if json_str.startswith("```"):
+                    json_str = re.sub(r'^```(?:json)?\s*', '', json_str)
+                    json_str = re.sub(r'\s*```$', '', json_str)
 
-        logger.info("DeepSeek structured %d clauses from document", len(clauses))
-        return clauses
+                clauses = json.loads(json_str)
+                if not isinstance(clauses, list):
+                    raise ValueError(f"Expected JSON array, got {type(clauses).__name__}")
+
+                logger.info("DeepSeek structured %d clauses from document", len(clauses))
+                return clauses
+
+        except (json.JSONDecodeError, KeyError, RuntimeError) as e:
+            last_error = e
+            logger.warning("structure_document attempt %d failed: %s", attempt + 1, e)
+            continue
+
+    raise RuntimeError(f"Structure document failed after {max_retries + 1} attempts: {last_error}")
 
 
 def compute_md_offsets(clauses: List[dict], content_md: str) -> List[dict]:

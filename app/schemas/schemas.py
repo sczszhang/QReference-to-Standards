@@ -72,7 +72,7 @@ class SearchResponse(BaseModel):
 
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
-    clause_ids: List[int] = Field(default_factory=list, max_length=50)
+    clause_ids: List[int] = Field(default_factory=list, min_length=1, max_length=50)
     use_rag: bool = False
     doc_id: Optional[int] = None
 

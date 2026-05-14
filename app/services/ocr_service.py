@@ -263,6 +263,27 @@ def _call_paddle(page_image_path: str) -> Dict:
 
 # ── 主处理函数 ──
 
+_PAGE_NUMBER_MD_RE = re.compile(r'^[\—\-\s]*\d+[\—\-\s]*$')
+_STANDARD_HEADER_MD_RE = re.compile(r'^(?:GB|CJJ|CH|CJ|TB|DL)[ /T]*[\d.]*\d')
+_PAGE_HEADER_FOOTER_MD_RE = re.compile(r'^第[一二三四五六七八九十\d]+页|共\d+页')
+
+
+def _clean_page_markdown(md: str) -> str:
+    """Remove page-number and standard-header lines from assembled markdown."""
+    parts = md.split("\n\n")
+    cleaned = []
+    for p in parts:
+        line = p.strip()
+        if _PAGE_NUMBER_MD_RE.match(line):
+            continue
+        if _STANDARD_HEADER_MD_RE.match(line):
+            continue
+        if _PAGE_HEADER_FOOTER_MD_RE.match(line):
+            continue
+        cleaned.append(p)
+    return "\n\n".join(cleaned)
+
+
 def process_pdf_page(page_image_path: str, page_num: int) -> Dict:
     """处理单个 PDF 页面。"""
     img = Image.open(page_image_path)
@@ -274,6 +295,9 @@ def process_pdf_page(page_image_path: str, page_num: int) -> Dict:
         result["layout_regions"] = _remove_interference(
             result["layout_regions"], page_w, page_h
         )
+
+    if result.get("page_markdown"):
+        result["page_markdown"] = _clean_page_markdown(result["page_markdown"])
 
     return result
 
