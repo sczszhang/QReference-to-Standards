@@ -1159,6 +1159,22 @@ function initReviewModule() {
   saveBtn.addEventListener('click', saveReviewClause);
   prevBtn.addEventListener('click', () => reviewNav(-1));
   nextBtn.addEventListener('click', () => reviewNav(1));
+  document.getElementById('review-edit-toggle').addEventListener('click', () => {
+    const display = document.getElementById('review-content-display');
+    const edit = document.getElementById('review-content-edit');
+    const btn = document.getElementById('review-edit-toggle');
+    if (edit.style.display === 'none') {
+      display.style.display = 'none';
+      edit.style.display = 'block';
+      btn.textContent = '预览';
+    } else {
+      // Update rendered preview before switching back
+      display.innerHTML = renderReviewContent(edit.value, reviewState.docId);
+      display.style.display = 'block';
+      edit.style.display = 'none';
+      btn.textContent = '编辑正文';
+    }
+  });
   document.getElementById('review-zoom-in').addEventListener('click', () => reviewZoom(0.25));
   document.getElementById('review-zoom-out').addEventListener('click', () => reviewZoom(-0.25));
   document.getElementById('review-zoom-reset').addEventListener('click', () => { reviewState.zoomLevel = 1; document.getElementById('review-page-image').style.transform = 'scale(1)'; });
@@ -1239,7 +1255,12 @@ function loadReviewClause(index) {
   document.getElementById('review-clause-label').textContent = `条款 #${c.id}`;
   document.getElementById('review-clause-number').value = c.clause_number || '';
   document.getElementById('review-clause-title').value = c.clause_title || '';
-  document.getElementById('review-content').value = c.content || '';
+  // Rendered content display
+  document.getElementById('review-content-display').innerHTML = renderReviewContent(c.content, c.doc_id || reviewState.docId);
+  document.getElementById('review-content-edit').value = c.content || '';
+  document.getElementById('review-content-edit').style.display = 'none';
+  document.getElementById('review-content-display').style.display = 'block';
+  document.getElementById('review-edit-toggle').textContent = '编辑正文';
   document.getElementById('review-clause-type').value = c.clause_type || 'normal';
   document.getElementById('review-page-number').value = c.page_number || '';
   document.getElementById('review-keywords').value = c.keywords || '';
@@ -1253,6 +1274,15 @@ function loadReviewClause(index) {
   renderClauseList();
 }
 
+function renderReviewContent(content, docId) {
+  if (!content) return '<span style=\"color:var(--text-muted)\">（无内容）</span>';
+  // Use the same renderMarkdown as search results
+  if (typeof renderMarkdown === 'function') {
+    return renderMarkdown(content, docId);
+  }
+  return escapeHtml(content).replace(/\n/g, '<br>');
+}
+
 async function saveReviewClause() {
   const c = reviewState.clauses[reviewState.currentIndex];
   if (!c) return;
@@ -1260,7 +1290,7 @@ async function saveReviewClause() {
   const body = {
     clause_number: document.getElementById('review-clause-number').value,
     clause_title: document.getElementById('review-clause-title').value,
-    content: document.getElementById('review-content').value,
+    content: document.getElementById('review-content-edit').value,
     clause_type: document.getElementById('review-clause-type').value,
     page_number: parseInt(document.getElementById('review-page-number').value) || c.page_number,
     keywords: document.getElementById('review-keywords').value,

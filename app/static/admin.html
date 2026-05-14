@@ -243,11 +243,15 @@
                   <label>页码 <input type="number" id="review-page-number" min="1"></label>
                   <label>章节 <input type="text" id="review-chapter-title"></label>
                   <label>关键词 <input type="text" id="review-keywords" placeholder="逗号分隔"></label>
-                  <label>正文 <textarea id="review-content" rows="8"></textarea></label>
+                  <label>正文
+                    <div id="review-content-display" class="review-content-rendered"></div>
+                    <textarea id="review-content-edit" rows="8" style="display:none"></textarea>
+                    <button type="button" id="review-edit-toggle" class="btn btn-sm" style="margin-top:4px">编辑正文</button>
+                  </label>
                 </div>
                 <div class="review-form-actions">
                   <button id="review-prev-btn" class="btn">← 上一条</button>
-                  <button id="review-save-btn" class="btn btn-primary">保存 (Ctrl+S)</button>
+                  <button id="review-save-btn" class="btn btn-primary">保存并标记已审 (Ctrl+S)</button>
                   <button id="review-next-btn" class="btn">下一条 →</button>
                 </div>
                 <div class="review-progress" id="review-progress"></div>
