@@ -1,39 +1,107 @@
-import logging
-import re
-from typing import List, Dict, Any
+"""OCR 服务 — 统一入口。
 
-import numpy as np
+负责:
+1. PDF 类型检测 (文字型 / 扫描件 / 混合型)
+2. 启动 paddle_worker 子进程
+3. 页面预处理 (干扰项去除)
+4. 融合 OCR + 布局分析结果
+"""
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
 from PIL import Image
+
+from app.config import PAGE_IMAGES_DIR
 
 logger = logging.getLogger(__name__)
 
-try:
-    import easyocr
-except ImportError:
-    logger.warning("easyocr 未安装，OCR 功能不可用")
-    easyocr = None
+# ── PDF 类型检测 ──
 
-from app.config import OCR_DPI
+def detect_pdf_type(pdf_path: str) -> str:
+    """检测 PDF 类型: 'text' | 'scanned' | 'mixed'
 
-# 全局初始化 EasyOCR（单例，避免重复加载模型）
-_reader = None
+    用 PyMuPDF 检查每页是否包含文本层。
+    """
+    import fitz
+    doc = fitz.open(pdf_path)
+    text_pages = 0
+    image_pages = 0
+    total = len(doc)
+
+    for page in doc:
+        text = page.get_text().strip()
+        images = page.get_images()
+
+        if len(text) > 100:
+            text_pages += 1
+        elif images:
+            image_pages += 1
+
+    doc.close()
+
+    if text_pages == total:
+        return "text"
+    elif image_pages == total or (image_pages > 0 and text_pages == 0):
+        return "scanned"
+    else:
+        return "mixed"
 
 
-def get_reader():
-    global _reader
-    if easyocr is None:
-        raise RuntimeError("easyocr 未安装，请执行 pip install easyocr")
-    if _reader is None:
-        _reader = easyocr.Reader(["ch_sim", "en"], gpu=False)
-    return _reader
+# ── 页面预处理 (干扰项去除) ──
+
+_HEADER_FOOTER_RATIO = 0.08
+
+_PAGE_NUMBER_RE = re.compile(r'^[\—\-\s]*\d+[\—\-\s]*$')
+_STANDARD_HEADER_RE = re.compile(r'^(?:GB|CJJ|CH|CJ|TB|DL)[ /T]*[\d.]*\d')
+_PAGE_HEADER_FOOTER_RE = re.compile(r'^第[一二三四五六七八九十\d]+页|共\d+页')
 
 
-def pdf_to_images(pdf_path: str, dpi: int = OCR_DPI) -> List[Any]:
-    """将 PDF 每页转为 PIL Image 列表"""
-    try:
-        import fitz
-    except ImportError:
-        raise RuntimeError("PyMuPDF (fitz) 未安装，请执行 pip install PyMuPDF")
+def _is_interference(region: Dict, page_w: int, page_h: int) -> Tuple[bool, str]:
+    """判断布局区域是否为干扰项。"""
+    bbox = region.get("bbox", [0, 0, 0, 0])
+    x1, y1, x2, y2 = bbox
+    rtype = region.get("type", "")
+
+    if y1 < page_h * _HEADER_FOOTER_RATIO or y2 > page_h * (1 - _HEADER_FOOTER_RATIO):
+        content = region.get("content", "").strip()
+        if _PAGE_NUMBER_RE.match(content):
+            return True, "page_number"
+        if _STANDARD_HEADER_RE.match(content):
+            return True, "standard_header"
+        if _PAGE_HEADER_FOOTER_RE.match(content):
+            return True, "page_header_footer"
+        if not content or len(content) < 5:
+            return True, "header_footer_blank"
+
+    if rtype == "header" or rtype == "footer":
+        return True, "layout_header_footer"
+
+    return False, ""
+
+
+def _remove_interference(regions: List[Dict], page_w: int, page_h: int) -> List[Dict]:
+    """去除干扰区域, 返回有效区域列表。"""
+    valid = []
+    for r in regions:
+        is_interference, reason = _is_interference(r, page_w, page_h)
+        if is_interference:
+            r["ignored"] = True
+            r["ignore_reason"] = reason
+            logger.debug("干扰项去除: %s (bbox=%s)", reason, r.get("bbox"))
+        valid.append(r)
+    return [r for r in valid if not r.get("ignored")]
+
+
+# ── PDF 转图片 ──
+
+def pdf_to_images(pdf_path: str, dpi: int = 200) -> List[Image.Image]:
+    import fitz
     doc = fitz.open(pdf_path)
     images = []
     try:
@@ -46,71 +114,171 @@ def pdf_to_images(pdf_path: str, dpi: int = OCR_DPI) -> List[Any]:
         doc.close()
 
 
-def ocr_page(image) -> List[Dict[str, Any]]:
-    """识别单页图片，返回文字块列表，每块包含 text + bbox"""
-    reader = get_reader()
-    img_array = np.array(image)
-    result = reader.readtext(img_array)
+# ── 文字型 PDF 文本提取 ──
+
+def _extract_text_blocks(page) -> List[Dict]:
+    """从文字型 PDF 页面提取文本块，包含位置信息。"""
     blocks = []
-    for bbox, text, confidence in result:
-        blocks.append({
-            "text": text,
-            "bbox": bbox,  # [[x1,y1],[x2,y1],[x2,y2],[x1,y2]]
-            "confidence": confidence
-        })
+    for b in page.get_text("dict").get("blocks", []):
+        if b.get("type") == 0:
+            for line in b.get("lines", []):
+                text = "".join(
+                    span.get("text", "") for span in line.get("spans", [])
+                ).strip()
+                if not text:
+                    continue
+                bbox = line.get("bbox", [0, 0, 0, 0])
+                blocks.append({
+                    "text": text,
+                    "bbox": bbox,
+                    "confidence": 1.0,
+                })
     return blocks
 
 
-def ocr_pdf(pdf_path: str) -> List[Dict[str, Any]]:
-    """完整 PDF OCR 流水线，返回每页的文字块列表"""
-    images = pdf_to_images(pdf_path)
-    pages = []
-    for page_idx, img in enumerate(images):
-        blocks = ocr_page(img)
-        pages.append({
-            "page_number": page_idx + 1,
-            "blocks": blocks
-        })
-    return pages
+# ── Paddle 子进程管理 ──
+
+_paddle_process: Optional[subprocess.Popen] = None
+_paddle_call_count: int = 0
+_PADDLE_RESTART_INTERVAL = 200  # 每处理 N 页重启子进程，释放 GPU 缓存
 
 
-# ═══════════════════════════════════════════════════════════════
-# PP-Structure layout analysis (figure/table/equation detection)
-# ═══════════════════════════════════════════════════════════════
-
-_layout_engine = None
+def _get_paddle_worker_path() -> str:
+    return str(Path(__file__).parent / "paddle_worker.py")
 
 
-_layout_engine = None
+def _get_python_executable() -> str:
+    """Return the Python executable from the conda env if available."""
+    # CONDA_PREFIX points to the conda environment root
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        candidate = Path(conda_prefix) / "python.exe"
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
 
 
-def get_layout_engine():
-    """获取或创建布局分析引擎（PPStructureV3 / PPStructure）。"""
-    global _layout_engine
-    if _layout_engine is not None:
-        return _layout_engine
-    engine_cls = None
-    # PPStructure is removed in paddleocr >= 3.5; try V3 first, then classic
-    try:
-        from paddleocr import PPStructureV3 as engine_cls
-    except ImportError:
+def _restart_paddle_worker(gpu_memory_fraction: float = 0.5):
+    """强制重启 Paddle 子进程。"""
+    global _paddle_process, _paddle_call_count
+    stop_paddle_worker()
+    _paddle_process = None
+    _paddle_call_count = 0
+    start_paddle_worker(gpu_memory_fraction)
+
+
+def start_paddle_worker(gpu_memory_fraction: float = 0.5):
+    """启动 Paddle 隔离子进程。"""
+    global _paddle_process
+    if _paddle_process is not None:
+        return
+
+    worker_script = _get_paddle_worker_path()
+    python_exe = _get_python_executable()
+    cmd = [python_exe, worker_script,
+           "--gpu-memory-fraction", str(gpu_memory_fraction)]
+    if os.environ.get("PADDLE_FORCE_CPU"):
+        cmd.append("--force-cpu")
+    _paddle_process = subprocess.Popen(cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # merge stderr→stdout to avoid PIPE deadlock
+        text=True,
+        bufsize=1,
+    )
+
+    # Read past all init log lines until the READY marker
+    while True:
+        line = _paddle_process.stdout.readline()
+        if line.strip() == "READY":
+            break
+        if not line:
+            # Process died during init
+            _paddle_process.wait(timeout=5)
+            _paddle_process = None
+            raise RuntimeError(f"Paddle worker died during startup (exit code: {_paddle_process.returncode})")
+
+
+def stop_paddle_worker():
+    """停止 Paddle 隔离子进程。"""
+    global _paddle_process
+    if _paddle_process is not None:
+        _paddle_process.terminate()
+        _paddle_process.wait(timeout=30)
+        _paddle_process = None
+
+
+def _call_paddle(page_image_path: str) -> Dict:
+    """向 paddle_worker 发送请求并获取结果。"""
+    global _paddle_process, _paddle_call_count
+
+    # 定期重启以释放 GPU 缓存
+    if _paddle_call_count >= _PADDLE_RESTART_INTERVAL:
+        logger.info("Paddle 子进程已达 %d 页上限，重启...", _PADDLE_RESTART_INTERVAL)
+        _restart_paddle_worker()
+
+    if _paddle_process is None or _paddle_process.poll() is not None:
+        _paddle_process = None
+        start_paddle_worker()
+
+    request = json.dumps({"page_path": page_image_path}) + "\n"
+    _paddle_process.stdin.write(request)
+    _paddle_process.stdin.flush()
+
+    # Read lines until we get valid JSON (skip C++ stdout noise from PaddlePaddle)
+    for _ in range(50):  # safety limit — avoid infinite loop
+        response = _paddle_process.stdout.readline()
+        if not response:
+            # Process died — restart and retry once
+            logger.warning("Paddle 子进程无响应，重启重试...")
+            _restart_paddle_worker()
+            _paddle_process.stdin.write(request)
+            _paddle_process.stdin.flush()
+            response = _paddle_process.stdout.readline()
+            if not response:
+                raise RuntimeError("Paddle 子进程重启后仍无法响应")
         try:
-            from paddleocr import PPStructure as engine_cls
-        except ImportError:
-            raise RuntimeError("paddleocr 无可用布局分析引擎")
-    try:
-        _layout_engine = engine_cls(lang="ch")
-    except Exception as e:
-        logger.warning("布局分析引擎初始化失败（%s），表格/图片检测不可用", e)
-        _layout_engine = None
-    return _layout_engine
+            _paddle_call_count += 1
+            return json.loads(response)
+        except json.JSONDecodeError:
+            # C++ noise on stdout — skip and read next line
+            logger.debug("跳过 Paddle 非 JSON 输出: %s", response.strip()[:100])
+            continue
+
+    raise RuntimeError("Paddle 子进程连续 50 行无有效 JSON 响应")
+
+
+# ── 主处理函数 ──
+
+def process_pdf_page(page_image_path: str, page_num: int) -> Dict:
+    """处理单个 PDF 页面。"""
+    img = Image.open(page_image_path)
+    page_w, page_h = img.size
+
+    result = _call_paddle(page_image_path)
+
+    if result.get("layout_regions"):
+        result["layout_regions"] = _remove_interference(
+            result["layout_regions"], page_w, page_h
+        )
+
+    return result
+
+
+# ── 保留辅助函数 (测试兼容) ──
+
+_TYPE_MAP = {
+    "text": "text", "title": "title", "figure": "figure",
+    "figure_title": "figure", "table": "table", "equation": "equation",
+    "formula": "equation", "header": "title", "footer": "text",
+    "number": "text", "reference": "text",
+}
 
 
 def _normalize_bbox(bbox) -> List[float]:
-    """Convert various bbox formats to [x1, y1, x2, y2]."""
     if not bbox:
         return [0.0, 0.0, 0.0, 0.0]
-    if len(bbox) == 4:
+    if len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox):
         return [float(v) for v in bbox]
     if len(bbox) == 2 and len(bbox[0]) == 2:
         return [float(bbox[0][0]), float(bbox[0][1]),
@@ -118,163 +286,37 @@ def _normalize_bbox(bbox) -> List[float]:
     return [0.0, 0.0, 0.0, 0.0]
 
 
-_TYPE_MAP = {
-    "text": "text",
-    "title": "title",
-    "figure": "figure",
-    "figure_title": "figure",
-    "table": "table",
-    "equation": "equation",
-    "formula": "equation",
-    "header": "title",
-    "footer": "text",
-    "number": "text",
-    "reference": "text",
-}
-
-
-def _get_attr(obj, name, default=None):
-    """Get attribute or dict key from an object."""
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _parse_v3_result(page_results, image: Image.Image) -> List[Dict[str, Any]]:
-    """Parse PPStructureV3's nested result into the unified region format."""
-    if not page_results:
-        return []
-    page = page_results[0]  # single page result
-
-    # Collect table HTML entries in detection order
-    table_html_list = []
-    for tr in page.get("table_res_list", []):
-        if isinstance(tr, dict):
-            html = tr.get("pred_html", "")
-            if html:
-                table_html_list.append(html)
-
-    # Parse layout blocks from parsing_res_list
-    regions = []
-    table_idx = 0
-    for block in page.get("parsing_res_list", []):
-        label = (_get_attr(block, "label") or "").lower()
-        bbox = _normalize_bbox(_get_attr(block, "bbox"))
-        region_type = _TYPE_MAP.get(label, "text")
-
-        if label == "table":
-            html = table_html_list[table_idx] if table_idx < len(table_html_list) else ""
-            table_idx += 1
-            regions.append({
-                "type": "table",
-                "bbox": bbox,
-                "content": html,
-                "img": None,
-            })
-        elif label in ("figure", "figure_title"):
-            img_array = _get_attr(block, "img") or _get_attr(block, "output_img")
-            regions.append({
-                "type": "figure",
-                "bbox": bbox,
-                "content": "",
-                "img": img_array,
-            })
-        elif label in ("equation", "formula"):
-            content = _get_attr(block, "content") or ""
-            regions.append({
-                "type": "equation",
-                "bbox": bbox,
-                "content": content,
-                "img": None,
-            })
-        else:
-            # text / title / header / footer — collect content
-            content = _get_attr(block, "content") or ""
-            regions.append({
-                "type": region_type,
-                "bbox": bbox,
-                "content": content,
-                "img": None,
-            })
-
-    return regions
-
-
-def analyze_layout(image: Image.Image) -> List[Dict[str, Any]]:
-    """Analyze a page image, return layout regions: {type, bbox, content, img}.
-
-    Returns list of dicts, each with:
-      - type: 'text' | 'title' | 'figure' | 'table' | 'equation'
-      - bbox: [x1, y1, x2, y2]
-      - content: text or table HTML (for text/title/table)
-      - img: numpy array or None (cropped sub-image from layout engine)
-    """
-    engine = get_layout_engine()
-    if engine is None:
-        return []
-
-    img_array = np.array(image)
-
-    # Detect engine type by checking for predict() method (PPStructureV3)
-    if hasattr(engine, "predict"):
-        try:
-            result = engine.predict(img_array)
-            return _parse_v3_result(result, image)
-        except Exception as e:
-            logger.error("PPStructureV3 layout analysis failed: %s", e)
-            return []
-    else:
-        # Classic PPStructure (__call__ convention)
-        try:
-            result = engine(img_array)
-        except Exception as e:
-            logger.error("PPStructure layout analysis failed: %s", e)
-            return []
-
-        if not isinstance(result, list):
-            logger.warning("PPStructure returned non-list: %s", type(result))
-            return []
-
-        regions = []
-        for item in result:
-            regions.append({
-                "type": item.get("type", "text"),
-                "bbox": item.get("bbox", [0, 0, 0, 0]),
-                "content": item.get("res", {}).get("text", "") or "",
-                "img": item.get("img"),
-            })
-        return regions
-
-
 def crop_figure(image, bbox) -> Image.Image:
-    """Crop a region from the page image using [x1, y1, x2, y2] bbox."""
     x1, y1, x2, y2 = [int(v) for v in bbox]
     return image.crop((x1, y1, x2, y2))
 
 
 def extract_caption(figure_type: str, page_regions: List[Dict], bbox: List[float]) -> str:
-    """Extract caption text near a figure/table region.
-
-    Looks within 50px above/below the bbox for patterns like
-    '图 1', 'Figure 2', '表 4.2', 'Table 1' etc.
-    Uses figure_type to match the correct caption type.
-    """
     _CAPTION_PATTERNS = {
         "figure": re.compile(r'^(?:图|Figure)\s*\d'),
         "table": re.compile(r'^(?:表|Table)\s*\d'),
     }
     pattern = _CAPTION_PATTERNS.get(figure_type, re.compile(r'^(?:图|表|Figure|Table)\s*\d'))
-
     x1, y1, x2, y2 = bbox
     captions = []
     for region in page_regions:
-        if region["type"] not in ("text", "title"):
+        if region.get("type") not in ("text", "title"):
             continue
         ry1, ry2 = region["bbox"][1], region["bbox"][3]
         rx1, rx2 = region["bbox"][0], region["bbox"][2]
-        # Vertical proximity and horizontal overlap
         if (abs(ry2 - y1) < 50 or abs(ry1 - y2) < 50) and not (rx2 < x1 or rx1 > x2):
             text = region.get("content", "").strip()
             if text and pattern.search(text):
                 captions.append(text)
     return captions[0] if captions else ""
+
+
+def analyze_layout(image: Image.Image) -> List[Dict]:
+    """Legacy function kept for backward compatibility."""
+    logger.warning("analyze_layout() is deprecated, use process_pdf_page() instead")
+    return []
+
+
+def get_layout_engine():
+    logger.warning("get_layout_engine() is deprecated")
+    return None
