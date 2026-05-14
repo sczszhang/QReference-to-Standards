@@ -77,7 +77,7 @@ def _init_pipeline():
     blank = np.zeros((100, 100, 3), dtype=np.uint8)
     layout.predict(blank)
     ocr.predict(blank, use_textline_orientation=True)
-    table.predict(Image.fromarray(blank))
+    table.predict(blank)
     formula.predict(blank)
 
     return {
@@ -167,7 +167,7 @@ def process_page(page_path: str, pipelines: dict) -> dict:
         if rtype == "table" and x2 > x1 and y2 > y1:
             try:
                 crop = page_img.crop((x1, y1, x2, y2))
-                tbl_raw = pipelines["table"].predict(crop)
+                tbl_raw = pipelines["table"].predict(np.array(crop))
                 if tbl_raw:
                     table_res = tbl_raw[0]
                     html = getattr(table_res, "pred_html", "") or ""
