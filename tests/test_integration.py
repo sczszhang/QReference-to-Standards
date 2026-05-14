@@ -670,36 +670,6 @@ class TestMarkdownAssembly:
         result = assemble_markdown("已有文本")
         assert result == "已有文本"
 
-    def test_process_page_blocks_markdown_fallback(self):
-        from app.services.text_processor import process_page_blocks_markdown
-        # With empty figures, should behave like plain text processing
-        blocks = [{"text": "第一条 总则", "bbox": [[0,0],[50,0],[50,20],[0,20]], "confidence": 0.95}]
-        result = process_page_blocks_markdown(blocks, [], {}, 5)
-        assert len(result) == 1
-        assert result[0]["page_number"] == 5
-        assert result[0]["content"] == "第一条 总则"
-
-    def test_process_page_blocks_markdown_with_figures(self):
-        from app.services.text_processor import process_page_blocks_markdown
-        # Paragraph blocks: first clause at top, second clause below
-        blocks = [
-            {"text": "第一条 总则", "bbox": [[0,0],[200,0],[200,30],[0,30]], "confidence": 0.95},
-            {"text": "本规范适用于测绘", "bbox": [[0,40],[300,40],[300,70],[0,70]], "confidence": 0.95},
-            {"text": "第二条 精度要求", "bbox": [[0,200],[200,200],[200,230],[0,230]], "confidence": 0.95},
-            {"text": "精度指标如下", "bbox": [[0,240],[200,240],[200,270],[0,270]], "confidence": 0.95},
-        ]
-        # Figure between clause groups at y~140 (between y=70 and y=200)
-        figs = [
-            {"bbox": [0, 100, 300, 180], "type": "figure", "caption": "示意图"},
-        ]
-        ids = {0: 42}
-        result = process_page_blocks_markdown(blocks, figs, ids, 3)
-        assert len(result) == 2
-        # Figure reference should appear in first clause (before second clause)
-        assert "figure://42" in result[0]["content"]
-        assert "第一条" in result[0]["content"]
-        assert "第二条" in result[1]["content"]
-
 
 # ═══════════════════════════════════════════════════════════════
 # Text Processor Unit Tests (no external deps, no mocking needed)
@@ -754,42 +724,3 @@ class TestTextProcessor:
     def test_merge_paragraphs_empty(self):
         from app.services.text_processor import merge_paragraphs
         assert merge_paragraphs([]) == []
-
-    def test_is_clause_start_chinese(self):
-        from app.services.text_processor import is_clause_start
-        assert is_clause_start("第一条 总则") is True
-        assert is_clause_start("第十二条 测量") is True
-        assert is_clause_start("这是普通段落") is False
-
-    def test_is_clause_start_numeric(self):
-        from app.services.text_processor import is_clause_start
-        assert is_clause_start("4.2.3 高程精度") is True
-        assert is_clause_start("4.2 精度要求") is True
-        assert is_clause_start("A.1 附录") is True
-
-    def test_split_clauses(self):
-        from app.services.text_processor import split_clauses
-        paragraphs = [
-            "前言段落",
-            "第一条 总则",
-            "本规范适用于所有测绘项目",
-            "第二条 引用标准",
-            "引用GB/T 12345标准"
-        ]
-        clauses = split_clauses(paragraphs)
-        assert len(clauses) == 3
-        assert clauses[0]["clause_number"] == ""
-        assert clauses[0]["content"] == "前言段落"
-        assert clauses[1]["clause_number"] == "第一条"
-        assert "总则" in clauses[1]["content"]
-        assert clauses[2]["clause_number"] == "第二条"
-
-    def test_process_page_blocks_full_pipeline(self):
-        from app.services.text_processor import process_page_blocks
-        blocks = [
-            self.make_block("第一条 总则"),
-            self.make_block("本规范适用于所有测绘项目"),
-        ]
-        clauses = process_page_blocks(blocks, page_number=5)
-        assert len(clauses) == 1
-        assert clauses[0]["page_number"] == 5

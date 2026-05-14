@@ -25,8 +25,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.services.ocr_service import crop_figure, extract_caption, _remove_interference
 from app.services.ocr_service import pdf_to_images
 from app.services.paddle_worker import _init_paddle, _init_pipeline, process_page as paddle_process_page
-from app.services.vector_service import embed_texts, batch_insert_vectors
-from app.services.typesense_service import upsert_clause
 from app.database import get_connection
 from app.config import PAGE_IMAGES_DIR
 from sqlalchemy import text
@@ -140,8 +138,7 @@ def reprocess(doc_id: int):
     # ── Phase 3: 逐页 OCR + 文本处理 ──
     conn = get_connection()
     try:
-        all_clause_ids = []
-        all_contents = []
+        page_markdowns = []
 
         import gc
 
@@ -226,33 +223,13 @@ def reprocess(doc_id: int):
                 except Exception as e:
                     logger.error("    保存图形/表格失败: %s", e)
 
-            # ── 使用 Paddle OCR 结果 ──
-            from app.services.rule_engine import lines_from_ocr_blocks, segment_paragraphs, normalize_text, split_clauses
+            # ── 收集 page_markdown ──
+            page_md = paddle_result.get("page_markdown", "")
+            if not page_md:
+                parts = [tb.get("text", "") for tb in text_blocks if tb.get("text")]
+                page_md = "\n\n".join(parts)
 
-            if not text_blocks:
-                conn.execute(
-                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                    {"processed": page_num, "id": doc_id}
-                )
-                conn.commit()
-                continue
-
-            # ── 文本处理（规则引擎） ──
-            lines = lines_from_ocr_blocks(text_blocks)
-            paragraphs = segment_paragraphs(lines)
-            paragraphs = [normalize_text(p) for p in paragraphs]
-            clauses = split_clauses(paragraphs)
-
-            for clause in clauses:
-                from app.services.rule_engine import extract_fields
-                fields = extract_fields(clause, "", page_num, term_library=None)
-                fields["doc_id"] = doc_id
-                result = conn.execute(
-                    text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
-                    fields
-                )
-                all_clause_ids.append(result.lastrowid)
-                all_contents.append(clause["content"])
+            page_markdowns.append(f"<!-- page={page_num} -->\n\n{page_md}")
 
             conn.execute(
                 text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
@@ -260,128 +237,15 @@ def reprocess(doc_id: int):
             )
             conn.commit()
 
+        full_md = "\n\n---\n\n".join(page_markdowns)
         conn.execute(
-            text("UPDATE documents SET page_count = :count WHERE id = :id"),
-            {"count": total_pages, "id": doc_id}
+            text("UPDATE documents SET content_md = :md, md_status = 'pending', page_count = :count WHERE id = :id"),
+            {"md": full_md, "count": total_pages, "id": doc_id}
         )
         conn.commit()
     finally:
         conn.close()
 
-    # ── 跨页表格合并 ──
-    if all_clause_ids:
-        try:
-            logger.info("  合并跨页表格...")
-            conn = get_connection()
-            rows = conn.execute(
-                text("SELECT id, clause_number, content, page_number FROM clauses WHERE doc_id = :doc_id ORDER BY page_number, id"),
-                {"doc_id": doc_id}
-            ).fetchall()
-
-            to_delete = set()
-            merged = []
-            i = 0
-            while i < len(rows):
-                if rows[i].id in to_delete:
-                    i += 1
-                    continue
-                curr = {"id": rows[i].id, "content": rows[i].content,
-                        "page_number": rows[i].page_number}
-
-                j = i + 1
-                while j < len(rows):
-                    nr = rows[j]
-                    if nr.id in to_delete:
-                        j += 1
-                        continue
-                    if (nr.page_number == curr["page_number"] + 1 and
-                        (not nr.clause_number or nr.clause_number.strip() == '') and
-                        nr.content.lstrip().startswith('|') and
-                        curr["content"].rstrip().endswith('|')):
-                        curr["content"] += "\n" + nr.content
-                        curr["page_number"] = nr.page_number
-                        to_delete.add(nr.id)
-                        j += 1
-                    else:
-                        break
-                merged.append(curr)
-                i += 1
-
-            if to_delete:
-                # Update merged clause contents
-                for m in merged:
-                    conn.execute(
-                        text("UPDATE clauses SET content = :content WHERE id = :id"),
-                        {"content": m["content"], "id": m["id"]}
-                    )
-
-                # Delete merged-away clauses and their vectors
-                id_list = list(to_delete)
-                placeholders = ", ".join(f":id_{k}" for k in range(len(id_list)))
-                params = {f"id_{k}": cid for k, cid in enumerate(id_list)}
-                conn.execute(text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"), params)
-                conn.execute(text(f"DELETE FROM clauses WHERE id IN ({placeholders})"), params)
-                conn.commit()
-                logger.info("    合并 %d 条跨页表格", len(to_delete))
-
-            conn.close()
-
-            # Rebuild clause lists for vectorization
-            all_clause_ids = [m["id"] for m in merged]
-            all_contents = [m["content"] for m in merged]
-        except Exception as e:
-            logger.error("  跨页表格合并失败: %s", e)
-
-    # ── 向量化 ──
-    if all_contents:
-        try:
-            logger.info("  向量化 %d 条文本...", len(all_contents))
-            vectors = embed_texts(all_contents)
-            batch_insert_vectors(all_clause_ids, vectors)
-        except Exception as e:
-            logger.error("  向量化失败: %s", e)
-
-    # ── Typesense 同步 ──
-    if all_clause_ids:
-        try:
-            import socket
-            s = socket.socket()
-            s.settimeout(2)
-            if s.connect_ex(("localhost", 8108)) != 0:
-                s.close()
-                raise ConnectionError("Typesense not reachable")
-            s.close()
-            logger.info("  同步 %d 条到 Typesense...", len(all_clause_ids))
-            conn2 = get_connection()
-            try:
-                clause_rows = conn2.execute(
-                    text("""SELECT c.id, c.doc_id, c.clause_number, c.clause_title,
-                                   c.content, c.page_number,
-                                   d.title AS standard_title, d.code AS standard_code
-                            FROM clauses c
-                            JOIN documents d ON c.doc_id = d.id
-                            WHERE c.doc_id = :doc_id"""),
-                    {"doc_id": doc_id}
-                ).fetchall()
-            finally:
-                conn2.close()
-            if clause_rows:
-                contents = [r.content for r in clause_rows]
-                embeddings = embed_texts(contents)
-                for row, emb in zip(clause_rows, embeddings):
-                    upsert_clause({
-                        "id": row.id,
-                        "doc_id": row.doc_id,
-                        "clause_number": row.clause_number or "",
-                        "clause_title": row.clause_title or "",
-                        "content": row.content,
-                        "standard_code": row.standard_code or "",
-                        "standard_title": row.standard_title,
-                        "page_number": row.page_number or 0,
-                        "content_embedding": emb,
-                    })
-        except Exception as e:
-            logger.error("Typesense 同步失败（文档 %d）：%s", doc_id, e)
 
     conn = get_connection()
     conn.execute(
@@ -391,7 +255,7 @@ def reprocess(doc_id: int):
     conn.commit()
     conn.close()
 
-    logger.info("=== 文档 %d 处理完成 (%d 页, %d 条) ===", doc_id, total_pages, len(all_contents))
+    logger.info("=== 文档 %d 处理完成 (%d 页) ===", doc_id, total_pages)
     return True
 
 
