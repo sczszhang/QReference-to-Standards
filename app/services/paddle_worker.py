@@ -170,8 +170,15 @@ def process_page(page_path: str, pipelines: dict) -> dict:
                 tbl_raw = pipelines["table"].predict(np.array(crop))
                 if tbl_raw:
                     table_res = tbl_raw[0]
-                    html = getattr(table_res, "pred_html", "") or ""
-                    region["content"] = html
+                    html_dict = getattr(table_res, "html", {})
+                    if html_dict:
+                        html = list(html_dict.values())[0] if html_dict else ""
+                        # Strip <html><body> wrappers from table HTML
+                        import re as _re
+                        table_match = _re.search(r'<table[^>]*>.*?</table>', html, _re.DOTALL | _re.IGNORECASE)
+                        if table_match:
+                            html = table_match.group(0)
+                        region["content"] = html
                 region["type"] = "table"
             except Exception:
                 region["type"] = "table"
