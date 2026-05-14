@@ -197,10 +197,19 @@ def process_document(doc_id: int, file_path: str):
                         if "<table" not in tbl_html:
                             continue
                         if page_clause_ids:
+                            # Match table to nearest clause by vertical position (y1)
+                            ty1 = tbl["bbox"][1]
+                            target_idx = len(page_clause_ids) - 1
+                            for idx in range(len(page_clause_ids)):
+                                ratio = (idx + 1) / len(page_clause_ids)
+                                est_y = ratio * 3500  # rough page height in layout coords
+                                if est_y >= ty1:
+                                    target_idx = idx
+                                    break
                             wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
                             conn.execute(
                                 text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
-                                {"tbl": wrapped, "id": page_clause_ids[-1]}
+                                {"tbl": wrapped, "id": page_clause_ids[target_idx]}
                             )
                             conn.commit()
 
@@ -283,10 +292,19 @@ def process_document(doc_id: int, file_path: str):
                         if "<table" not in tbl_html:
                             continue
                         if page_clause_ids:
+                            # Match table to nearest clause by vertical position (y1)
+                            ty1 = tbl["bbox"][1]
+                            target_idx = len(page_clause_ids) - 1
+                            for idx in range(len(page_clause_ids)):
+                                ratio = (idx + 1) / len(page_clause_ids)
+                                est_y = ratio * 3500  # rough page height in layout coords
+                                if est_y >= ty1:
+                                    target_idx = idx
+                                    break
                             wrapped = f'\n<div class="embedded-table">\n{tbl_html}\n</div>\n'
                             conn.execute(
                                 text("UPDATE clauses SET content = CONCAT(content, :tbl) WHERE id = :id"),
-                                {"tbl": wrapped, "id": page_clause_ids[-1]}
+                                {"tbl": wrapped, "id": page_clause_ids[target_idx]}
                             )
                             conn.commit()
 
