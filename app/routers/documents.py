@@ -13,8 +13,8 @@ from app.config import UPLOAD_DIR, PAGE_IMAGES_DIR
 from app.database import get_connection
 from app.routers.dependencies import get_current_user, optional_user, require_admin
 from app.schemas.schemas import DocumentResponse, DocumentListResponse
-from app.services.ocr_service import ocr_pdf, analyze_layout, crop_figure, extract_caption
-from app.services.text_processor import process_page_blocks, process_page_blocks_markdown
+from app.services.ocr_service import crop_figure, extract_caption
+from app.services.typesense_service import delete_clause as typesense_delete_clause
 from app.services.vector_service import embed_texts, batch_insert_vectors
 
 logger = logging.getLogger(__name__)
@@ -53,14 +53,10 @@ def _doc_from_row(row):
 
 
 def process_document(doc_id: int, file_path: str):
-    """后台处理文档：OCR → 文本后处理 → 向量化 → 入库。
-
-    The flow is split so that DB write failures don't lose OCR work,
-    and vectorization failures don't prevent the document from being usable.
-    """
+    """后台处理文档：类型检测 → 分流 → OCR/文本提取 → 规则引擎 → 向量化 → 入库。"""
     _set_status(doc_id, "processing")
 
-    # Clean up clauses, figures, and vectors from any previous run (retry safety)
+    # Clean up previous run
     conn = get_connection()
     try:
         clause_ids = [r.id for r in conn.execute(
@@ -78,152 +74,217 @@ def process_document(doc_id: int, file_path: str):
     finally:
         conn.close()
 
-    # Remove existing figure image directory
     fig_cleanup_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
     if fig_cleanup_dir.exists():
         shutil.rmtree(fig_cleanup_dir, ignore_errors=True)
 
     try:
-        # First pass: count pages quickly with PyMuPDF (no OCR) so we can show progress
+        from app.services.ocr_service import (
+            detect_pdf_type, pdf_to_images, process_pdf_page, _extract_text_blocks,
+            start_paddle_worker,
+        )
+        from app.services.rule_engine import (
+            lines_from_ocr_blocks, segment_paragraphs, normalize_text,
+            split_clauses, extract_fields,
+        )
+
+        from app.config import TERM_LIBRARY_PATH
+        from app.services.term_library import TermLibrary
+        term_library = None
         try:
-            import fitz
-            pdf_doc = fitz.open(file_path)
-            total_pages = len(pdf_doc)
-            pdf_doc.close()
-        except Exception:
-            total_pages = 0
+            term_library = TermLibrary(str(TERM_LIBRARY_PATH))
+        except Exception as e:
+            logger.warning("术语库未加载，跳过术语校验: %s", e)
+
+        import fitz
+        pdf_doc = fitz.open(file_path)
+        total_pages = len(pdf_doc)
+        pdf_doc.close()
+
+        pdf_type = detect_pdf_type(file_path)
+        logger.info("文档 %d: PDF 类型 = %s (%d 页)", doc_id, pdf_type, total_pages)
         _set_status(doc_id, "processing", pages_total=total_pages)
 
-        # Convert PDF to images page-by-page, OCR, insert, update progress
-        from app.services.ocr_service import pdf_to_images, ocr_page
-        images = pdf_to_images(file_path)
+        # Always need paddle for layout analysis (figures/tables)
+        start_paddle_worker()
+
+        # Get standard_code from document
+        conn = get_connection()
+        try:
+            doc_row = conn.execute(
+                text("SELECT code FROM documents WHERE id = :id"), {"id": doc_id}
+            ).fetchone()
+            standard_code = doc_row.code if doc_row else ""
+        finally:
+            conn.close()
 
         conn = get_connection()
         try:
             all_clause_ids = []
             all_contents = []
 
-            # Pre-create page image directory
             page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
             page_img_dir.mkdir(parents=True, exist_ok=True)
 
-            for page_idx, img in enumerate(images):
-                page_num = page_idx + 1
+            if pdf_type == "text":
+                pdf_doc = fitz.open(file_path)
+                page_images = pdf_to_images(file_path, dpi=150)
+                for page_num in range(1, total_pages + 1):
+                    page = pdf_doc[page_num - 1]
+                    page_img = page_images[page_num - 1]
 
-                # Save page image for preview
-                img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
+                    page_img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
 
-                # ── Layout analysis (figure/table/equation detection) ──
-                layout_regions = []
-                figure_regions = []
-                try:
-                    layout_regions = analyze_layout(img)
+                    text_blocks = _extract_text_blocks(page)
+
+                    img_path = str(page_img_dir / f"{page_num}.jpg")
+                    paddle_result = process_pdf_page(img_path, page_num)
+                    layout_regions = paddle_result.get("layout_regions", [])
+
+                    lines = lines_from_ocr_blocks(text_blocks)
+                    paragraphs = segment_paragraphs(lines)
+                    paragraphs = [normalize_text(p) for p in paragraphs]
+
                     figure_regions = [
                         r for r in layout_regions
                         if r["type"] in ("figure", "table", "equation")
                     ]
-                except Exception as e:
-                    logger.error("Layout analysis failed on page %d of doc %d: %s", page_num, doc_id, e)
 
-                # ── Process detected figures ──
-                page_figure_ids = {}
-                if figure_regions:
-                    fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
-                    fig_save_dir.mkdir(parents=True, exist_ok=True)
+                    # Process figures
+                    page_figure_ids = {}
+                    if figure_regions:
+                        fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+                        fig_save_dir.mkdir(parents=True, exist_ok=True)
+                        from app.services.ocr_service import crop_figure, extract_caption
+                        from PIL import Image as PILImage
+                        page_img_pil = PILImage.open(img_path)
+                        for fig_idx, fig in enumerate(figure_regions):
+                            try:
+                                caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
+                                fig_img = crop_figure(page_img_pil, fig["bbox"])
+                                result = conn.execute(
+                                    text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
+                                    {"doc_id": doc_id, "page_number": page_num, "bbox_json": json.dumps(fig["bbox"]), "caption": caption, "figure_type": fig["type"]}
+                                )
+                                fig_db_id = result.lastrowid
+                                page_figure_ids[fig_idx] = fig_db_id
+                                fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
+                                fig_img.save(str(fig_image_path), "JPEG", quality=85)
+                                conn.execute(text("UPDATE figures SET image_path = :path WHERE id = :id"), {"path": str(fig_image_path), "id": fig_db_id})
+                                conn.commit()
+                            except Exception as e:
+                                logger.error("Figure processing failed page %d: %s", page_num, e)
 
-                    for fig_idx, fig in enumerate(figure_regions):
-                        try:
-                            caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
-                            fig["caption"] = caption
-                            fig_img = crop_figure(img, fig["bbox"])
+                    chapters = split_clauses(paragraphs)
+                    for clause in chapters:
+                        fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
+                        fields["doc_id"] = doc_id
+                        result = conn.execute(
+                            text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
+                            fields
+                        )
+                        all_clause_ids.append(result.lastrowid)
+                        all_contents.append(clause["content"])
 
-                            result = conn.execute(
-                                text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type, image_path) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type, :image_path)"),
-                                {
-                                    "doc_id": doc_id,
-                                    "page_number": page_num,
-                                    "bbox_json": json.dumps(fig["bbox"]),
-                                    "caption": caption,
-                                    "figure_type": fig["type"],
-                                    "image_path": "",
-                                }
-                            )
-                            fig_db_id = result.lastrowid
-                            page_figure_ids[fig_idx] = fig_db_id
-
-                            # Save cropped image named by DB id
-                            fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
-                            fig_img.save(str(fig_image_path), "JPEG", quality=85)
-
-                            # Update image_path in DB
-                            conn.execute(
-                                text("UPDATE figures SET image_path = :path WHERE id = :id"),
-                                {"path": str(fig_image_path), "id": fig_db_id}
-                            )
-                            conn.commit()
-                        except Exception as e:
-                            logger.error("Failed to process figure on page %d of doc %d: %s", page_num, doc_id, e)
-                            continue
-
-                try:
-                    blocks = ocr_page(img)
-                except Exception as e:
-                    logger.error("OCR failed on page %d of doc %d: %s", page_num, doc_id, e)
-                    continue
-
-                if not blocks:
-                    conn.execute(
-                        text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                        {"processed": page_num, "id": doc_id}
-                    )
+                    conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
                     conn.commit()
-                    continue
+                pdf_doc.close()
+            else:
+                images = pdf_to_images(file_path)
+                for page_idx, img in enumerate(images):
+                    page_num = page_idx + 1
+                    img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
 
-                # Try markdown assembly with figures; fall back to plain text
-                try:
-                    clauses = process_page_blocks_markdown(blocks, figure_regions, page_figure_ids, page_num)
-                except Exception as e:
-                    logger.warning("Markdown assembly failed on page %d of doc %d: %s. Falling back to plain text.", page_num, doc_id, e)
-                    clauses = process_page_blocks(blocks, page_num)
-                for clause in clauses:
-                    result = conn.execute(
-                        text("INSERT INTO clauses (doc_id, clause_number, title, section_path, content, page_number) VALUES (:doc_id, :number, :title, :section_path, :content, :page)"),
-                        {"doc_id": doc_id, "number": clause.get("number", ""), "title": clause.get("title", ""), "section_path": clause.get("section_path", ""), "content": clause["content"], "page": clause.get("page_number")}
-                    )
-                    all_clause_ids.append(result.lastrowid)
-                    all_contents.append(clause["content"])
+                    img_path = str(page_img_dir / f"{page_num}.jpg")
+                    paddle_result = process_pdf_page(img_path, page_num)
 
-                # Update progress after each page
-                conn.execute(
-                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                    {"processed": page_num, "id": doc_id}
-                )
-                conn.commit()
+                    if paddle_result.get("error"):
+                        logger.error("Page %d error: %s", page_num, paddle_result["error"])
+                        continue
 
-            conn.execute(
-                text("UPDATE documents SET page_count = :count WHERE id = :id"),
-                {"count": total_pages, "id": doc_id}
-            )
+                    text_blocks = paddle_result.get("text_blocks", [])
+                    layout_regions = paddle_result.get("layout_regions", [])
+
+                    if not text_blocks:
+                        conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
+                        conn.commit()
+                        continue
+
+                    lines = lines_from_ocr_blocks(text_blocks)
+                    paragraphs = segment_paragraphs(lines)
+                    paragraphs = [normalize_text(p) for p in paragraphs]
+
+                    figure_regions = [
+                        r for r in layout_regions
+                        if r["type"] in ("figure", "table", "equation")
+                    ]
+
+                    page_figure_ids = {}
+                    if figure_regions:
+                        fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+                        fig_save_dir.mkdir(parents=True, exist_ok=True)
+                        from app.services.ocr_service import crop_figure, extract_caption
+                        from PIL import Image as PILImage
+                        page_img_pil = PILImage.open(img_path)
+                        for fig_idx, fig in enumerate(figure_regions):
+                            try:
+                                caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
+                                fig_img = crop_figure(page_img_pil, fig["bbox"])
+                                result = conn.execute(
+                                    text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
+                                    {"doc_id": doc_id, "page_number": page_num, "bbox_json": json.dumps(fig["bbox"]), "caption": caption, "figure_type": fig["type"]}
+                                )
+                                fig_db_id = result.lastrowid
+                                page_figure_ids[fig_idx] = fig_db_id
+                                fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
+                                fig_img.save(str(fig_image_path), "JPEG", quality=85)
+                                conn.execute(text("UPDATE figures SET image_path = :path WHERE id = :id"), {"path": str(fig_image_path), "id": fig_db_id})
+                                conn.commit()
+                            except Exception as e:
+                                logger.error("Figure processing failed page %d: %s", page_num, e)
+
+                    chapters = split_clauses(paragraphs)
+                    for clause in chapters:
+                        fields = extract_fields(clause, standard_code, page_num, term_library=term_library)
+                        fields["doc_id"] = doc_id
+                        result = conn.execute(
+                            text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
+                            fields
+                        )
+                        all_clause_ids.append(result.lastrowid)
+                        all_contents.append(clause["content"])
+
+                    conn.execute(text("UPDATE documents SET pages_processed = :processed WHERE id = :id"), {"processed": page_num, "id": doc_id})
+                    conn.commit()
+
+            conn.execute(text("UPDATE documents SET page_count = :count WHERE id = :id"), {"count": total_pages, "id": doc_id})
             conn.commit()
         finally:
             conn.close()
 
-        # Vectorization — outside the clause transaction so failures don't roll back clauses
         try:
             if all_contents:
+                from app.services.vector_service import embed_texts, batch_insert_vectors
                 vectors = embed_texts(all_contents)
                 batch_insert_vectors(all_clause_ids, vectors)
         except Exception as e:
-            logger.error("Vector embedding failed for doc %d: %s. Clauses are in DB.", doc_id, e)
+            logger.error("Vector embedding failed for doc %d: %s", doc_id, e)
 
-        # Typesense sync — independent from vector embedding (may reuse embeddings)
-        try:
-            if all_clause_ids:
+        # Typesense sync — independent from vector embedding
+        if all_clause_ids:
+            try:
+                import socket
+                s = socket.socket()
+                s.settimeout(2)
+                if s.connect_ex(("localhost", 8108)) != 0:
+                    s.close()
+                    raise ConnectionError("Typesense not reachable")
+                s.close()
                 from app.services.typesense_service import upsert_clause
                 conn2 = get_connection()
                 try:
                     clause_rows = conn2.execute(
-                        text("""SELECT c.id, c.doc_id, c.clause_number, c.title AS clause_title,
+                        text("""SELECT c.id, c.doc_id, c.clause_number, c.clause_title,
                                        c.content, c.page_number,
                                        d.title AS standard_title, d.code AS standard_code
                                 FROM clauses c
@@ -248,8 +309,8 @@ def process_document(doc_id: int, file_path: str):
                             "page_number": row.page_number or 0,
                             "content_embedding": emb,
                         })
-        except Exception as e:
-            logger.error("Typesense sync failed for doc %d: %s. Clauses are in DB.", doc_id, e)
+            except Exception as e:
+                logger.warning("Typesense sync skipped for doc %d: %s", doc_id, e)
 
         _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
     except Exception:
@@ -488,6 +549,12 @@ def delete_document(doc_id: int, user: dict = Depends(require_admin)):
         ).fetchall()
         if clause_ids:
             ids = [r.id for r in clause_ids]
+            # Purge from Typesense first
+            for cid in ids:
+                try:
+                    typesense_delete_clause(cid)
+                except Exception:
+                    pass
             placeholders = ", ".join(f":id_{i}" for i in range(len(ids)))
             conn.execute(
                 text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),

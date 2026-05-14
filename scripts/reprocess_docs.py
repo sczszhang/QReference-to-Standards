@@ -12,7 +12,7 @@ os.environ["FLAGS_use_mkldnn"] = "0"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 os.environ.setdefault("DB_USER", "root")
-os.environ.setdefault("DB_PASSWORD", "qwer1234")
+os.environ.setdefault("DB_PASSWORD", "")
 os.environ.setdefault("DB_HOST", "localhost")
 os.environ.setdefault("DB_PORT", "3306")
 os.environ.setdefault("DB_NAME", "knowledge_base")
@@ -22,9 +22,11 @@ logger = logging.getLogger("reprocess")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.services.ocr_service import ocr_page, crop_figure, extract_caption
-from app.services.text_processor import process_page_blocks_markdown, process_page_blocks
+from app.services.ocr_service import crop_figure, extract_caption, _remove_interference
+from app.services.ocr_service import pdf_to_images
+from app.services.paddle_worker import _init_paddle, _init_pipeline, process_page as paddle_process_page
 from app.services.vector_service import embed_texts, batch_insert_vectors
+from app.services.typesense_service import upsert_clause
 from app.database import get_connection
 from app.config import PAGE_IMAGES_DIR
 from sqlalchemy import text
@@ -32,35 +34,18 @@ from sqlalchemy import text
 import shutil
 import json
 import fitz
-import subprocess
 from PIL import Image
 
-# ── 布局分析使用独立子进程（避免 Paddle + PyTorch DLL 冲突） ──
+# 全局 Paddle 模型实例（延迟初始化，所有文档复用）
+_paddle_pipeline = None
 
-def _run_layout_analysis(pages_dir, doc_id):
-    """Run PPStructureV3 in a subprocess to avoid DLL conflicts."""
-    output_path = pages_dir.parent / f"layout_{doc_id}.json"
-    worker_script = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "app", "services", "layout_worker.py"
-    )
-    python_exe = sys.executable
 
-    result = subprocess.run(
-        [python_exe, worker_script, str(pages_dir), str(output_path)],
-        capture_output=True, text=True, timeout=600
-    )
-
-    if result.returncode != 0 and not output_path.exists():
-        logger.error("布局分析子进程失败 (rc=%d): %s", result.returncode, result.stderr[:200])
-        return {}
-
-    if output_path.exists():
-        with open(output_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        output_path.unlink(missing_ok=True)
-        return data
-    return {}
+def _get_paddle_models():
+    global _paddle_pipeline
+    if _paddle_pipeline is None:
+        _init_paddle(0.3)
+        _paddle_pipeline = _init_pipeline()
+    return _paddle_pipeline
 
 
 def reprocess(doc_id: int):
@@ -140,20 +125,17 @@ def reprocess(doc_id: int):
 
     pdf_doc_lazy = fitz.open(row.file_path)
     try:
-        img_dpi = 200
+        img_dpi = 300
         for page_idx in range(len(pdf_doc_lazy)):
             pix = pdf_doc_lazy[page_idx].get_pixmap(dpi=img_dpi)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            img.save(str(page_img_dir / f"{page_idx + 1}.jpg"), "JPEG", quality=85)
+            img.save(str(page_img_dir / f"{page_idx + 1}.jpg"), "JPEG", quality=90)
     finally:
         pdf_doc_lazy.close()
     logger.info("所有预览图已保存到 %s", page_img_dir)
 
-    # ── Phase 2: 布局分析（子进程，避免 Paddle + PyTorch 冲突） ──
-    layout_data = {}
-    if not os.environ.get("SKIP_LAYOUT"):
-        layout_data = _run_layout_analysis(page_img_dir, doc_id)
-        logger.info("布局分析完成: %d 页", len(layout_data))
+    # ── Phase 2+3: 逐页 OCR + 布局分析（直接调用 PPStructureV3 统一产线） ──
+    paddle_pipeline = _get_paddle_models()
 
     # ── Phase 3: 逐页 OCR + 文本处理 ──
     conn = get_connection()
@@ -161,34 +143,62 @@ def reprocess(doc_id: int):
         all_clause_ids = []
         all_contents = []
 
+        import gc
+
         for page_idx in range(total_pages):
             page_num = page_idx + 1
             logger.info("  处理第 %d/%d 页...", page_num, total_pages)
 
-            # 从磁盘加载页面图片
-            img = Image.open(str(page_img_dir / f"{page_num}.jpg")).convert("RGB")
+            # 每 10 页清理一次 GPU 缓存
+            if page_num > 1 and page_num % 10 == 1:
+                gc.collect()
+                try:
+                    import paddle
+                    paddle.device.cuda.empty_cache()
+                except Exception:
+                    pass
 
-            # 获取该页的布局分析结果
-            page_layout = layout_data.get(str(page_num), {}) if layout_data else {}
-            layout_regions = page_layout if isinstance(page_layout, list) else []
-            if isinstance(page_layout, dict) and "_error" in page_layout:
-                logger.warning("    第 %d 页布局分析失败: %s", page_num, page_layout["_error"])
-                layout_regions = []
+            # 直接调用 Paddle 模型（OCR + 布局分析）
+            img_path = str(page_img_dir / f"{page_num}.jpg")
+            try:
+                paddle_result = paddle_process_page(img_path, paddle_pipeline)
+                img = Image.open(img_path)
+                if paddle_result.get("layout_regions"):
+                    paddle_result["layout_regions"] = _remove_interference(
+                        paddle_result["layout_regions"], img.width, img.height
+                    )
+            except Exception as e:
+                logger.error("    第 %d 页处理异常: %s", page_num, e)
+                paddle_result = {"error": str(e)}
+
+            if paddle_result.get("error"):
+                logger.error("    第 %d 页处理失败: %s", page_num, paddle_result["error"])
+                conn.execute(
+                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
+                    {"processed": page_num, "id": doc_id}
+                )
+                conn.commit()
+                continue
+
+            text_blocks = paddle_result.get("text_blocks", [])
+            layout_regions = paddle_result.get("layout_regions", [])
+
+            if layout_regions:
+                logger.info("    布局分析: %d 个区域", len(layout_regions))
 
             figure_regions = [
                 r for r in layout_regions
                 if r["type"] in ("figure", "table", "equation")
             ]
-            if layout_regions:
-                logger.info("    布局分析: %d 个区域, %d 个图形/表格", len(layout_regions), len(figure_regions))
 
             # ── 保存检测到的图形/表格 ──
+            page_img_pil = Image.open(img_path)
             page_figure_ids = {}
             for fig_idx, fig in enumerate(figure_regions):
                 try:
                     caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
                     fig["caption"] = caption
-                    fig_img = crop_figure(img, fig["bbox"])
+                    fig_img = crop_figure(page_img_pil, fig["bbox"])
 
                     result = conn.execute(
                         text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type, image_path) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type, :image_path)"),
@@ -216,11 +226,10 @@ def reprocess(doc_id: int):
                 except Exception as e:
                     logger.error("    保存图形/表格失败: %s", e)
 
-            # ── OCR ──
-            try:
-                blocks = ocr_page(img)
-            except Exception as e:
-                logger.error("    OCR 失败: %s", e)
+            # ── 使用 Paddle OCR 结果 ──
+            from app.services.rule_engine import lines_from_ocr_blocks, segment_paragraphs, normalize_text, split_clauses
+
+            if not text_blocks:
                 conn.execute(
                     text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
                     {"processed": page_num, "id": doc_id}
@@ -228,35 +237,19 @@ def reprocess(doc_id: int):
                 conn.commit()
                 continue
 
-            if not blocks:
-                conn.execute(
-                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                    {"processed": page_num, "id": doc_id}
-                )
-                conn.commit()
-                continue
-
-            # ── 文本拼接（优先 Markdown） ──
-            try:
-                if figure_regions:
-                    clauses = process_page_blocks_markdown(blocks, figure_regions, page_figure_ids, page_num)
-                else:
-                    clauses = process_page_blocks(blocks, page_num)
-            except Exception as e:
-                logger.warning("    Markdown 拼接失败，使用纯文本: %s", e)
-                clauses = process_page_blocks(blocks, page_num)
+            # ── 文本处理（规则引擎） ──
+            lines = lines_from_ocr_blocks(text_blocks)
+            paragraphs = segment_paragraphs(lines)
+            paragraphs = [normalize_text(p) for p in paragraphs]
+            clauses = split_clauses(paragraphs)
 
             for clause in clauses:
+                from app.services.rule_engine import extract_fields
+                fields = extract_fields(clause, "", page_num, term_library=None)
+                fields["doc_id"] = doc_id
                 result = conn.execute(
-                    text("INSERT INTO clauses (doc_id, clause_number, title, section_path, content, page_number) VALUES (:doc_id, :number, :title, :section_path, :content, :page)"),
-                    {
-                        "doc_id": doc_id,
-                        "number": clause.get("number", ""),
-                        "title": clause.get("title", ""),
-                        "section_path": clause.get("section_path", ""),
-                        "content": clause["content"],
-                        "page": clause.get("page_number"),
-                    }
+                    text("INSERT INTO clauses (doc_id, standard_code, chapter_title, clause_number, clause_title, content, clause_type, mandatory_type, section_path, keywords, auto_keywords, page_number) VALUES (:doc_id, :standard_code, :chapter_title, :clause_number, :clause_title, :content, :clause_type, :mandatory_type, :section_path, :keywords, :auto_keywords, :page_number)"),
+                    fields
                 )
                 all_clause_ids.append(result.lastrowid)
                 all_contents.append(clause["content"])
@@ -347,6 +340,48 @@ def reprocess(doc_id: int):
             batch_insert_vectors(all_clause_ids, vectors)
         except Exception as e:
             logger.error("  向量化失败: %s", e)
+
+    # ── Typesense 同步 ──
+    if all_clause_ids:
+        try:
+            import socket
+            s = socket.socket()
+            s.settimeout(2)
+            if s.connect_ex(("localhost", 8108)) != 0:
+                s.close()
+                raise ConnectionError("Typesense not reachable")
+            s.close()
+            logger.info("  同步 %d 条到 Typesense...", len(all_clause_ids))
+            conn2 = get_connection()
+            try:
+                clause_rows = conn2.execute(
+                    text("""SELECT c.id, c.doc_id, c.clause_number, c.clause_title,
+                                   c.content, c.page_number,
+                                   d.title AS standard_title, d.code AS standard_code
+                            FROM clauses c
+                            JOIN documents d ON c.doc_id = d.id
+                            WHERE c.doc_id = :doc_id"""),
+                    {"doc_id": doc_id}
+                ).fetchall()
+            finally:
+                conn2.close()
+            if clause_rows:
+                contents = [r.content for r in clause_rows]
+                embeddings = embed_texts(contents)
+                for row, emb in zip(clause_rows, embeddings):
+                    upsert_clause({
+                        "id": row.id,
+                        "doc_id": row.doc_id,
+                        "clause_number": row.clause_number or "",
+                        "clause_title": row.clause_title or "",
+                        "content": row.content,
+                        "standard_code": row.standard_code or "",
+                        "standard_title": row.standard_title,
+                        "page_number": row.page_number or 0,
+                        "content_embedding": emb,
+                    })
+        except Exception as e:
+            logger.error("Typesense 同步失败（文档 %d）：%s", doc_id, e)
 
     conn = get_connection()
     conn.execute(
