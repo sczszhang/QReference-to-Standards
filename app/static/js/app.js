@@ -1146,7 +1146,7 @@ function initReviewModule() {
 
   statusFilter.addEventListener('change', e => {
     if (reviewState.docId) {
-      api.get(`/api/documents/${reviewState.docId}/clauses?limit=500&status=${e.target.value}`)
+      API.get(`/api/documents/${reviewState.docId}/clauses?limit=500&status=${e.target.value}`)
         .then(data => {
           reviewState.clauses = data.items;
           reviewState.currentIndex = 0;
@@ -1176,7 +1176,7 @@ function initReviewModule() {
 
 async function loadReviewDocs() {
   try {
-    const data = await api.get('/api/documents');
+    const data = await API.get('/api/documents');
     const sel = document.getElementById('review-doc-select');
     sel.innerHTML = '<option value="">请选择规范...</option>';
     for (const doc of data.documents || []) {
@@ -1195,7 +1195,7 @@ async function openReviewDocument(docId) {
   reviewState.zoomLevel = 1;
 
   try {
-    const data = await api.get(`/api/documents/${docId}/clauses?limit=500`);
+    const data = await API.get(`/api/documents/${docId}/clauses?limit=500`);
     reviewState.clauses = data.items;
   } catch (e) {
     console.error('load clauses:', e);
@@ -1203,7 +1203,7 @@ async function openReviewDocument(docId) {
   }
 
   try {
-    const stats = await api.get(`/api/documents/${docId}/clauses/stats`);
+    const stats = await API.get(`/api/documents/${docId}/clauses/stats`);
     document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
   } catch (e) { /* ignore */ }
 
@@ -1268,13 +1268,13 @@ async function saveReviewClause() {
   };
 
   try {
-    await api.put(`/api/documents/clauses/${c.id}`, body);
+    await API.put(`/api/documents/clauses/${c.id}`, body);
     c.is_corrected = true;
     Object.assign(c, body);
     loadReviewClause(reviewState.currentIndex);
     showToast('保存成功', 'success');
     try {
-      const stats = await api.get(`/api/documents/${reviewState.docId}/clauses/stats`);
+      const stats = await API.get(`/api/documents/${reviewState.docId}/clauses/stats`);
       document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
     } catch (e) { /* ignore */ }
     if (reviewState.currentIndex < reviewState.clauses.length - 1) {
