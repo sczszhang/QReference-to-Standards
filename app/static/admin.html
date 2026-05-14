@@ -36,6 +36,10 @@
             <span class="nav-icon">&#x1F4DD;</span>
             反馈管理
           </button>
+          <button data-tab="review">
+            <span class="nav-icon">&#x1F50D;</span>
+            条款审核
+          </button>
         </nav>
       </aside>
 
@@ -194,6 +198,63 @@
               <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
             </tbody>
           </table>
+        </div>
+
+        <!-- Review Tab -->
+        <div class="tab-content" id="tab-review">
+          <div class="admin-header">
+            <h3>条款审核</h3>
+          </div>
+          <div class="review-container">
+            <div class="review-toolbar">
+              <select id="review-doc-select"><option value="">请选择规范...</option></select>
+              <input type="number" id="review-page-filter" placeholder="页码" min="1" style="width:70px">
+              <select id="review-status-filter">
+                <option value="">全部</option>
+                <option value="uncorrected">未审核</option>
+                <option value="corrected">已审核</option>
+              </select>
+              <span id="review-stats" class="review-stats"></span>
+            </div>
+            <div class="review-main">
+              <div class="review-image-panel">
+                <img id="review-page-image" src="" alt="原页面图片">
+                <div class="review-image-controls">
+                  <button id="review-zoom-in">+</button>
+                  <button id="review-zoom-out">-</button>
+                  <button id="review-zoom-reset">重置</button>
+                </div>
+              </div>
+              <div class="review-form-panel">
+                <div class="review-form-header">
+                  <span id="review-clause-label">条款 #—</span>
+                  <span id="review-corrected-badge" class="badge-corrected" style="display:none">已审核</span>
+                </div>
+                <div class="review-form-fields">
+                  <label>编号 <input type="text" id="review-clause-number"></label>
+                  <label>标题 <input type="text" id="review-clause-title"></label>
+                  <label>类型
+                    <select id="review-clause-type">
+                      <option value="normal">正文</option>
+                      <option value="meta">元数据</option>
+                      <option value="appendix">附录</option>
+                    </select>
+                  </label>
+                  <label>页码 <input type="number" id="review-page-number" min="1"></label>
+                  <label>章节 <input type="text" id="review-chapter-title"></label>
+                  <label>关键词 <input type="text" id="review-keywords" placeholder="逗号分隔"></label>
+                  <label>正文 <textarea id="review-content" rows="8"></textarea></label>
+                </div>
+                <div class="review-form-actions">
+                  <button id="review-prev-btn" class="btn">← 上一条</button>
+                  <button id="review-save-btn" class="btn btn-primary">保存 (Ctrl+S)</button>
+                  <button id="review-next-btn" class="btn">下一条 →</button>
+                </div>
+                <div class="review-progress" id="review-progress"></div>
+              </div>
+            </div>
+            <div class="review-clause-list" id="review-clause-list"></div>
+          </div>
         </div>
       </div>
     </div>
