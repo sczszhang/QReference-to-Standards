@@ -29,12 +29,19 @@ class Document:
 class Clause:
     id: int
     doc_id: int
-    clause_number: Optional[str]
-    title: Optional[str]
-    content: str
-    page_number: Optional[int]
-    section_path: Optional[str]
-    created_at: datetime
+    standard_code: Optional[str] = None
+    chapter_title: Optional[str] = None
+    clause_number: Optional[str] = None
+    clause_title: Optional[str] = None
+    content: str = ""
+    clause_type: str = "normal"
+    mandatory_type: Optional[str] = None
+    section_path: Optional[str] = None
+    keywords: Optional[str] = None
+    auto_keywords: Optional[str] = None
+    page_number: Optional[int] = None
+    is_corrected: int = 0
+    created_at: Optional[str] = None
 
 
 @dataclass

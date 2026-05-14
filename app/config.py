@@ -70,10 +70,16 @@ TYPESENSE_COLLECTION = os.getenv("TYPESENSE_COLLECTION", "clauses")
 OCR_LANG = "ch"
 OCR_DPI = 200
 
+# ── PaddlePaddle GPU config ──
+PADDLE_GPU_MEMORY_FRACTION = float(os.getenv("PADDLE_GPU_MEMORY_FRACTION", "0.5"))
+
 # DeepSeek API (optional — AI summary will be unavailable without it)
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-v4-flash"
+
+# Term library path (for OCR correction)
+TERM_LIBRARY_PATH = DATA_DIR / "term_library" / "term_library.json"
 
 
 def validate_config():

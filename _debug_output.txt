@@ -1,0 +1,42 @@
+Waiting for READY...
+[3s] init: ��Ϣ: ���ṩ��ģʽ�޷��ҵ��ļ���
+[3s] init: E:\ProgramData\envs\knowledge-base\Lib\site-packages\paddle\utils\cpp_extension\extension_utils.py:718: UserWarning: No ccache found. Please be aware that recompiling all source files may be required.
+[3s] init: warnings.warn(warning_message)
+[9s] init: [32mCreating model: ('PP-LCNet_x1_0_doc_ori', None, None)[0m
+[9s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-LCNet_x1_0_doc_ori`.[0m
+[9s] init: WARNING: Logging before InitGoogleLogging() is written to STDERR
+[9s] init: W0514 00:39:22.413537 17016 gpu_resources.cc:114] Please NOTE: device: 0, GPU Compute Capability: 7.5, Driver API Version: 13.0, Runtime API Version: 12.6
+[10s] init: [32mCreating model: ('UVDoc', None, None)[0m
+[10s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\UVDoc`.[0m
+[13s] init: [32mCreating model: ('PP-DocBlockLayout', None, None)[0m
+[13s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-DocBlockLayout`.[0m
+[18s] init: [32mCreating model: ('PP-DocLayout_plus-L', None, None)[0m
+[18s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-DocLayout_plus-L`.[0m
+[24s] init: [32mCreating model: ('PP-LCNet_x1_0_textline_ori', None, None)[0m
+[24s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-LCNet_x1_0_textline_ori`.[0m
+[25s] init: [32mCreating model: ('PP-OCRv5_server_det', None, None)[0m
+[25s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-OCRv5_server_det`.[0m
+[29s] init: [32mCreating model: ('PP-OCRv5_server_rec', None, None)[0m
+[29s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-OCRv5_server_rec`.[0m
+[30s] init: [32mCreating model: ('PP-LCNet_x1_0_table_cls', None, None)[0m
+[30s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-LCNet_x1_0_table_cls`.[0m
+[30s] init: [32mCreating model: ('SLANeXt_wired', None, None)[0m
+[30s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\SLANeXt_wired`.[0m
+[37s] init: [32mCreating model: ('SLANet_plus', None, None)[0m
+[37s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\SLANet_plus`.[0m
+[37s] init: [32mCreating model: ('RT-DETR-L_wired_table_cell_det', None, None)[0m
+[37s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\RT-DETR-L_wired_table_cell_det`.[0m
+[44s] init: [32mCreating model: ('RT-DETR-L_wireless_table_cell_det', None, None)[0m
+[44s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\RT-DETR-L_wireless_table_cell_det`.[0m
+[50s] init: [32mCreating model: ('PP-FormulaNet_plus-L', None, None)[0m
+[50s] init: [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `H:\Users\wsr\.paddlex\official_models\PP-FormulaNet_plus-L`.[0m
+[60s] init: [33mNot supported input data type! Only `numpy.ndarray` and `str` are supported! So has been ignored: <PIL.Image.Image image mode=RGB size=100x100 at 0x20EA8872060>.[0m
+[60s] READY received
+Request sent at 60s
+Response at 60s
+Raw length: 174
+Decoded (first 500): [33mNot supported input data type! Only `numpy.ndarray` and `str` are supported! So has been ignored: <PIL.Image.Image image mode=RGB size=1402x2056 at 0x20EA8870F50>.[0m
+
+JSON error: Expecting value: line 1 column 1 (char 0)
+Raw repr: b'\x1b[33mNot supported input data type! Only `numpy.ndarray` and `str` are supported! So has been ignored: <PIL.Image.Image image mode=RGB size=1402x2056 at 0x20EA8870F50>.\x1b[0m\r\n'
+Done

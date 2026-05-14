@@ -64,9 +64,16 @@ clauses = Table(
     Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
     Column("clause_number", String(100)),
     Column("title", String(255)),
+    Column("clause_title", String(255)),
     Column("content", Text, nullable=False),
     Column("page_number", Integer),
     Column("section_path", String(255)),
+    Column("standard_code", String(50)),
+    Column("chapter_title", String(200)),
+    Column("clause_type", String(20), server_default=sa_text("'normal'")),
+    Column("mandatory_type", String(15)),
+    Column("keywords", Text),
+    Column("auto_keywords", Text),
     Column("is_corrected", Integer, server_default=sa_text("0")),
     Column("created_at", DateTime, server_default=func.now()),
 )
@@ -156,8 +163,36 @@ def _ensure_columns():
                 "ALTER TABLE clauses ADD COLUMN is_corrected TINYINT(1) DEFAULT 0"
             ))
             conn.commit()
+        except Exception as e:
+            logger.warning("Failed to add is_corrected: %s", e)
         finally:
             conn.close()
+
+    # ── clauses: new OCR redesign fields ──
+    inspector = inspect(engine)
+    clauses_cols = [col["name"] for col in inspector.get_columns("clauses")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("standard_code", "VARCHAR(50)"),
+            ("chapter_title", "VARCHAR(200)"),
+            ("clause_title", "VARCHAR(200)"),
+            ("clause_type", "VARCHAR(20) DEFAULT 'normal'"),
+            ("mandatory_type", "VARCHAR(15)"),
+            ("keywords", "TEXT"),
+            ("auto_keywords", "TEXT"),
+        ]:
+            if col_name not in clauses_cols:
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE clauses ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on clauses: %s", col_name, e)
+                    conn.rollback()
+    finally:
+        conn.close()
 
     # ── documents: file_hash, pages_total, pages_processed ──
     doc_cols = [col["name"] for col in inspector.get_columns("documents")]
@@ -169,10 +204,14 @@ def _ensure_columns():
             ("pages_processed", "INTEGER DEFAULT 0"),
         ]:
             if col_name not in doc_cols:
-                conn.execute(sa_text(
-                    f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
-                ))
-            conn.commit()
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on documents: %s", col_name, e)
+                    conn.rollback()
     finally:
         conn.close()
 

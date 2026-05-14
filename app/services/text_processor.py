@@ -1,42 +1,15 @@
-import re
 from html.parser import HTMLParser
 from typing import List, Dict, Any, Tuple, Union
 
+from app.services.rule_engine import normalize_text as _rule_normalize
+from app.services.rule_engine import lines_from_ocr_blocks, segment_paragraphs
+from app.services.rule_engine import split_clauses as _rule_split_clauses
+from app.services.rule_engine import _parse_clause_start as _rule_parse_clause_start
+from app.services.rule_engine import _compute_section_path as _rule_compute_section_path
+
 
 def normalize_ocr_text(text: str) -> str:
-    """Post-process OCR text to fix common EasyOCR recognition errors.
-
-    EasyOCR on Chinese technical docs often outputs full-width CJK glyphs
-    for what should be half-width symbols in numeric/technical contexts.
-    """
-    # Full-width colon between digits → half-width  (1：500 → 1:500)
-    text = re.sub(r'(\d)：(?=\d)', r'\1:', text)
-    # full-width colon following a digit+unit pattern
-    text = re.sub(r'(m|km|cm|mm|%)：(?=\d)', r'\1:', text, flags=re.I)
-    # full-width colon after a standard code prefix
-    text = re.sub(r'([GT])：', r'\1:', text)
-
-    # Full-width dot between digits → half-width  (1．1 → 1.1)
-    text = re.sub(r'(\d)．(\d)', r'\1.\2', text)
-
-    # Full-width percent → half-width
-    text = text.replace('％', '%')
-
-    # Full-width space → half-width space
-    text = text.replace('　', ' ')
-
-    # Full-width comma preceding alphanumeric → half-width
-    text = re.sub(r'，(?=[a-zA-Z0-9])', r', ', text)
-    text = re.sub(r'(?<=[a-zA-Z0-9])，', r',', text)
-
-    # Full-width parentheses containing alphanumeric → half-width
-    # e.g. （GB/T 7929-2017）→ (GB/T 7929-2017)
-    text = re.sub(r'（([^）]*[a-zA-Z0-9][^）]*)）', r'(\1)', text)
-
-    # Multiple consecutive spaces → single space
-    text = re.sub(r' {2,}', ' ', text)
-
-    return text
+    return _rule_normalize(text)
 
 
 def html_table_to_markdown(html: str) -> str | None:
@@ -161,110 +134,25 @@ def merge_paragraphs(blocks: List[Dict[str, Any]], y_threshold: int = 40) -> Lis
     return [text for text, _, _ in merge_paragraphs_with_positions(blocks, y_threshold)]
 
 
-# ── 条款编号解析 ──
-
-# Pattern → (number, title)
-_CLAUSE_PATTERNS = [
-    # "4.2.3 高程精度" or bare "4.2.3.1"  (≥3 levels → strict match)
-    re.compile(r'^(\d+(?:\.\d+){2,})(?:\s+(\S.*))?$'),
-    # "4.2 高程精度"  (2 levels → must have title text to avoid false match on decimals)
-    re.compile(r'^(\d+\.\d+)\s+(\S.*)$'),
-    # "第4.2.3条 高程精度要求" / "第5条"
-    re.compile(r'^第(\d+(?:\.\d+)*)条[：\s]*(.*)$'),
-    # "第一条 总则" / "第十二条 测量"
-    re.compile(r'^(第[一二三四五六七八九十百千\d]+条)[：\s]*(.*)$'),
-    # "A.1 附录A"  (appendix)
-    re.compile(r'^([A-Z]\.\d+)[：\s]+(.*)$'),
-]
+def is_clause_start(line: str) -> bool:
+    """判断一行是否为新条款的开始"""
+    return _rule_parse_clause_start(line.strip()) is not None
 
 
 def _compute_section_path(number: str) -> str:
-    """Derive parent-section path from a dotted clause number.
-
-    >>> _compute_section_path('4.2.3')
-    '4/4.2'
-    >>> _compute_section_path('4.2')
-    '4'
-    >>> _compute_section_path('第一条')
-    ''
-    """
-    if not number:
-        return ''
-    parts = number.split('.')
-    if len(parts) < 2:
-        return ''
-    # Rebuild hierarchical prefixes: 4.2.3 → ['4', '4.2'] → '4/4.2'
-    prefixes = ['.'.join(parts[:i + 1]) for i in range(len(parts) - 1)]
-    return '/'.join(prefixes)
-
-
-def is_clause_start(line: str) -> bool:
-    """判断一行是否为新条款的开始"""
-    line = line.strip()
-    if not line:
-        return False
-    for pat in _CLAUSE_PATTERNS:
-        if pat.match(line):
-            return True
-    return False
-
-
-def _parse_clause_start(line: str) -> dict | None:
-    """Try to parse *line* as a new clause.  Returns ``{number, title,
-    section_path, content}`` or ``None`` when the line is not a clause header.
-
-    The extracted *title* is capped at the first sentence boundary (。！？)
-    so that multi-sentence paragraphs aren't mistaken for a clause heading.
-    """
-    for pat in _CLAUSE_PATTERNS:
-        m = pat.match(line.strip())
-        if m:
-            number = m.group(1)
-            raw_title = (m.group(2) or '').strip()
-            # Only keep the first sentence as the title — the rest is body content.
-            title = re.split(r'[。！？]', raw_title, maxsplit=1)[0].strip()
-            # If the "title" is unreasonably long it's not a real heading → discard
-            if len(title) > 150:
-                title = ''
-            return {
-                "number": number,
-                "title": title,
-                "section_path": _compute_section_path(number),
-                "content": line.strip(),
-            }
-    return None
+    """Derive parent-section path from a dotted clause number."""
+    return _rule_compute_section_path(number)
 
 
 def split_clauses(paragraphs: List[str]) -> List[Dict[str, Any]]:
-    """将段落列表按条款切分，产出含 ``number / title / section_path / content`` 的字典。"""
-    clauses: List[Dict[str, Any]] = []
-    current: dict | None = None
-
-    for para in paragraphs:
-        para = para.strip()
-        if not para:
-            continue
-
-        parsed = _parse_clause_start(para)
-        if parsed:
-            if current:
-                clauses.append(current)
-            current = parsed
-        else:
-            if current:
-                current["content"] += "\n" + para
-            else:
-                current = {"number": "", "title": "", "section_path": "", "content": para}
-
-    if current:
-        clauses.append(current)
-
-    return clauses
+    """将段落列表按条款切分，委托 rule_engine 实现。"""
+    return _rule_split_clauses(paragraphs)
 
 
 def process_page_blocks(blocks: List[Dict[str, Any]], page_number: int) -> List[Dict[str, Any]]:
     """处理一页 OCR 结果，返回条款列表"""
-    paragraphs = merge_paragraphs(blocks)
+    lines = lines_from_ocr_blocks(blocks)
+    paragraphs = segment_paragraphs(lines)
     paragraphs = [normalize_ocr_text(p) for p in paragraphs]
     clauses = split_clauses(paragraphs)
     for c in clauses:
