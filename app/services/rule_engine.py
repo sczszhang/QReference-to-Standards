@@ -1,11 +1,7 @@
-"""规则引擎 — 后处理流水线。
+"""文本归一化工具。
 
-纯 Python 实现，无框架依赖。五个处理阶段：
-1. 全局归一化 (normalize)
-2. 换行断句 & 自然段还原 (segment_paragraphs)
-3. 条款拆分 (split_clauses)
-4. 术语库校验 (TermLibrary 调用)
-5. 字段结构化 (extract_fields)
+保留 normalize_text（Unicode 归一化、全半角统一）用于 OCR 后处理。
+段落分割和条款拆分功能已迁移至 LLM 流水线。
 """
 import json
 import re
@@ -58,20 +54,6 @@ def normalize_text(text: str) -> str:
 # ── 阶段 2: 换行断句 & 自然段还原 ──
 
 _SENTENCE_END = re.compile(r'[。！？；](?:[""」』\)）])?$')
-
-_CLAUSE_PATTERNS = [
-    # Multi-level: 5.3.2.1  or  5.3.2.1 标题文字
-    re.compile(r'^(\d+(?:\.\d+){2,})(?:\s+([一-鿿\w].*))?$'),
-    # Two-level: 5.3 标题(必须以中文开头，过滤掉表格数据行如"0.1 1:500 0.05")
-    re.compile(r'^(\d+\.\d+)\s+([一-鿿][一-鿿\w\s]*)$'),
-    # 第X条
-    re.compile(r'^第(\d+(?:\.\d+)*)条[：\s]*(.*)$'),
-    re.compile(r'^(第[一二三四五六七八九十百千\d]+条)[：\s]*(.*)$'),
-    # Appendix: A.1
-    re.compile(r'^([A-Z]\.\d+)[：\s]+(.*)$'),
-    re.compile(r'^附录\s*([A-Z])'),
-    re.compile(r'^(前言|范围|规范性引用文件|术语和定义|总则)\s*$'),
-]
 
 
 class LineInfo:
@@ -181,147 +163,3 @@ def lines_from_ocr_blocks(blocks: List[Dict]) -> List[LineInfo]:
     return lines
 
 
-# ── 阶段 3: 条款拆分 ──
-
-_META_SECTIONS = {"前言", "范围", "规范性引用文件", "术语和定义", "总则",
-                  "目次", "目 次", "参考文献", "参考文 献", "引言", "引 言"}
-_META_PATTERN = re.compile(
-    r"^(?:前\s*言|引\s*言|目\s*次|范\s*围|"
-    r"规范性引用文件|术语和定义|参考文\s*献|总\s*则)$"
-)
-
-
-def _compute_section_path(number: str) -> str:
-    if not number:
-        return ''
-    parts = number.split('.')
-    if len(parts) < 2:
-        return ''
-    prefixes = ['.'.join(parts[:i + 1]) for i in range(len(parts) - 1)]
-    return '/'.join(prefixes)
-
-
-def _parse_clause_start(line: str) -> Optional[Dict]:
-    stripped = line.strip()
-    if not stripped:
-        return None
-
-    if stripped in _META_SECTIONS or _META_PATTERN.match(stripped):
-        return {
-            "clause_number": "",
-            "clause_title": stripped,
-            "clause_type": "meta",
-            "content": stripped,
-        }
-
-    m = re.match(r'^附录\s*([A-Z])[：\s]*(.*)$', stripped)
-    if m:
-        clause_num = f"{m.group(1)}"
-        title = m.group(2).strip()
-        return {
-            "clause_number": clause_num,
-            "clause_title": title,
-            "clause_type": "appendix",
-            "section_path": clause_num,
-            "content": stripped,
-        }
-
-    for pat in _CLAUSE_PATTERNS:
-        m = pat.match(stripped)
-        if m:
-            groups = m.groups()
-            clause_num = groups[0]
-            title = groups[1] if len(groups) > 1 and groups[1] else ""
-            title = re.split(r'[。！？]', title, maxsplit=1)[0].strip()
-            if len(title) > 150:
-                title = ''
-            return {
-                "clause_number": clause_num,
-                "clause_title": title,
-                "clause_type": "normal",
-                "section_path": _compute_section_path(clause_num),
-                "content": stripped,
-            }
-
-    return None
-
-
-def split_clauses(paragraphs: List[str]) -> List[Dict]:
-    clauses: List[Dict] = []
-    current: Optional[Dict] = None
-
-    for para in paragraphs:
-        para = para.strip()
-        if not para:
-            continue
-
-        parsed = _parse_clause_start(para)
-        if parsed:
-            if current:
-                clauses.append(current)
-            current = parsed
-        else:
-            if current:
-                current["content"] += "\n" + para
-            else:
-                current = {
-                    "clause_number": "",
-                    "clause_title": "",
-                    "clause_type": "normal",
-                    "section_path": "",
-                    "content": para,
-                }
-
-    if current:
-        clauses.append(current)
-
-    return clauses
-
-
-# ── 阶段 5: 字段结构化 ──
-
-def _derive_mandatory_type(standard_code: str) -> Optional[str]:
-    if not standard_code:
-        return None
-    code = standard_code.strip()
-    if code.startswith("GB/T") or code.startswith("GB/T "):
-        return "recommended"
-    if code.startswith("GB "):
-        return "mandatory"
-    return None
-
-
-def _extract_keywords(text: str, term_library=None) -> List[str]:
-    keywords = []
-    if term_library:
-        keywords.extend(term_library.detect_terms(text))
-    _STOP_CHARS = frozenset('的了在是与我有着不和就对以要到会也能上下中')
-    cjk = re.findall(r'[一-鿿]', text)
-    for i in range(len(cjk) - 1):
-        bigram = cjk[i] + cjk[i + 1]
-        if bigram not in keywords and bigram not in _STOP_CHARS:
-            keywords.append(bigram)
-    return keywords
-
-
-def extract_fields(clause: Dict, standard_code: str, page_number: int,
-                   chapter_title: str = "", term_library=None) -> Dict:
-    return {
-        "standard_code": standard_code,
-        "chapter_title": chapter_title,
-        "clause_number": clause.get("clause_number", ""),
-        "clause_title": clause.get("clause_title", ""),
-        "content": clause.get("content", ""),
-        "clause_type": clause.get("clause_type", "normal"),
-        "mandatory_type": _derive_mandatory_type(standard_code),
-        "section_path": clause.get("section_path", ""),
-        "keywords": json.dumps(
-            _extract_keywords(clause.get("content", ""), term_library),
-            ensure_ascii=False
-        ),
-        "auto_keywords": json.dumps(
-            _extract_keywords(clause.get("content", ""), term_library),
-            ensure_ascii=False
-        ),
-        "page_number": page_number,
-    }
