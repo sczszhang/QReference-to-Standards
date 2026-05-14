@@ -1159,6 +1159,24 @@ function initReviewModule() {
   saveBtn.addEventListener('click', saveReviewClause);
   prevBtn.addEventListener('click', () => reviewNav(-1));
   nextBtn.addEventListener('click', () => reviewNav(1));
+  document.getElementById('review-delete-btn').addEventListener('click', async () => {
+    const c = reviewState.clauses[reviewState.currentIndex];
+    if (!c || !confirm(`确认删除条款 #${c.id}（第${c.page_number}页）？\\n此操作不可撤销。`)) return;
+    try {
+      await API.request('DELETE', `/api/documents/clauses/${c.id}`);
+      reviewState.clauses.splice(reviewState.currentIndex, 1);
+      if (reviewState.clauses.length === 0) {
+        document.getElementById('review-form-panel').innerHTML = '<p style=\"padding:32px;text-align:center;color:var(--text-muted)\">所有条款已删除</p>';
+        return;
+      }
+      const newIdx = Math.min(reviewState.currentIndex, reviewState.clauses.length - 1);
+      await openReviewDocument(reviewState.docId);
+      loadReviewClause(newIdx);
+      showToast('已删除', 'success');
+    } catch (e) {
+      showToast('删除失败: ' + (e.message || '未知错误'), 'error');
+    }
+  });
   document.getElementById('review-edit-toggle').addEventListener('click', () => {
     const display = document.getElementById('review-content-display');
     const edit = document.getElementById('review-content-edit');

@@ -695,6 +695,28 @@ def update_clause(clause_id: int, req: ClauseUpdateRequest, user: dict = Depends
         conn.close()
 
 
+@router.delete("/clauses/{clause_id}")
+def delete_clause(clause_id: int, user: dict = Depends(require_admin)):
+    """Delete a single clause (e.g. blank page noise)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id FROM clauses WHERE id = :id"), {"id": clause_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Clause not found")
+        conn.execute(
+            text("DELETE FROM vss_clauses WHERE clause_id = :id"), {"id": clause_id}
+        )
+        conn.execute(
+            text("DELETE FROM clauses WHERE id = :id"), {"id": clause_id}
+        )
+        conn.commit()
+        return {"message": "Clause deleted"}
+    finally:
+        conn.close()
+
+
 @router.get("/{doc_id}/clauses/stats")
 def clause_review_stats(doc_id: int, user: dict = Depends(require_admin)):
     conn = get_connection()
