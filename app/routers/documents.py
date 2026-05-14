@@ -678,9 +678,17 @@ def update_clause(clause_id: int, req: ClauseUpdateRequest, user: dict = Depends
             )
             conn.commit()
             if "content" in updates:
-                from app.services.vector_service import embed_texts, batch_insert_vectors
+                from app.services.vector_service import embed_texts
                 vec = embed_texts([updates["content"]])
-                batch_insert_vectors([clause_id], vec)
+                conn.execute(
+                    text("DELETE FROM vss_clauses WHERE clause_id = :id"),
+                    {"id": clause_id}
+                )
+                conn.execute(
+                    text("INSERT INTO vss_clauses (clause_id, embedding) VALUES (:clause_id, :embedding)"),
+                    {"clause_id": clause_id, "embedding": json.dumps(vec[0])}
+                )
+                conn.commit()
 
         return {"message": "Clause updated", "fields": list(updates.keys())}
     finally:
