@@ -103,10 +103,15 @@ function renderMarkdown(text, docId) {
   if (typeof marked !== 'undefined') {
     const withImages = text.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
       (match, alt, figId) => {
-        return `<img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(alt || '')}" class="result-figure" loading="lazy">`;
+        const label = alt || '图表';
+        return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
       }
     );
-    return marked.parse(withImages, { breaks: true });
+    // Wrap tables after marked rendering — marked.parse produces <table> elements
+    let html = marked.parse(withImages, { breaks: true });
+    html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
+    html = html.replace(/<\/table>/g, '</table></div>');
+    return html;
   }
   return escapeHtml(text);
 }
