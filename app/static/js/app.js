@@ -84,6 +84,15 @@ const API = {
   },
   deleteUser(userId) {
     return this.request('DELETE', `/api/users/${userId}`);
+  },
+  get(path) {
+    return this.request('GET', path);
+  },
+  put(path, body) {
+    return this.request('PUT', path, body);
+  },
+  post(path, body) {
+    return this.request('POST', path, body);
   }
 };
 
@@ -1138,12 +1147,12 @@ function initReviewModule() {
   statusFilter.addEventListener('change', e => {
     if (reviewState.docId) {
       api.get(`/api/documents/${reviewState.docId}/clauses?limit=500&status=${e.target.value}`)
-        .then(r => r.json()).then(data => {
+        .then(data => {
           reviewState.clauses = data.items;
           reviewState.currentIndex = 0;
           renderClauseList();
           if (data.items.length) loadReviewClause(0);
-        });
+        }).catch(err => console.error('filter clauses:', err));
     }
   });
 
@@ -1166,15 +1175,17 @@ function initReviewModule() {
 }
 
 async function loadReviewDocs() {
-  const resp = await api.get('/api/documents');
-  if (!resp.ok) return;
-  const data = await resp.json();
-  const sel = document.getElementById('review-doc-select');
-  sel.innerHTML = '<option value="">请选择规范...</option>';
-  for (const doc of data.documents || []) {
-    if (doc.status === 'done') {
-      sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+  try {
+    const data = await api.get('/api/documents');
+    const sel = document.getElementById('review-doc-select');
+    sel.innerHTML = '<option value="">请选择规范...</option>';
+    for (const doc of data.documents || []) {
+      if (doc.status === 'done') {
+        sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+      }
     }
+  } catch (e) {
+    console.error('loadReviewDocs:', e);
   }
 }
 
@@ -1183,16 +1194,18 @@ async function openReviewDocument(docId) {
   reviewState.currentIndex = 0;
   reviewState.zoomLevel = 1;
 
-  const resp = await api.get(`/api/documents/${docId}/clauses?limit=500`);
-  if (!resp.ok) return;
-  const data = await resp.json();
-  reviewState.clauses = data.items;
-
-  const statsResp = await api.get(`/api/documents/${docId}/clauses/stats`);
-  if (statsResp.ok) {
-    const stats = await statsResp.json();
-    document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
+  try {
+    const data = await api.get(`/api/documents/${docId}/clauses?limit=500`);
+    reviewState.clauses = data.items;
+  } catch (e) {
+    console.error('load clauses:', e);
+    return;
   }
+
+  try {
+    const stats = await api.get(`/api/documents/${docId}/clauses/stats`);
+    document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
+  } catch (e) { /* ignore */ }
 
   renderClauseList();
   if (reviewState.clauses.length) loadReviewClause(0);
@@ -1254,22 +1267,21 @@ async function saveReviewClause() {
     is_corrected: true,
   };
 
-  const resp = await api.put(`/api/documents/clauses/${c.id}`, body);
-  if (resp.ok) {
+  try {
+    await api.put(`/api/documents/clauses/${c.id}`, body);
     c.is_corrected = true;
     Object.assign(c, body);
     loadReviewClause(reviewState.currentIndex);
     showToast('保存成功', 'success');
-    const statsResp = await api.get(`/api/documents/${reviewState.docId}/clauses/stats`);
-    if (statsResp.ok) {
-      const stats = await statsResp.json();
+    try {
+      const stats = await api.get(`/api/documents/${reviewState.docId}/clauses/stats`);
       document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
-    }
+    } catch (e) { /* ignore */ }
     if (reviewState.currentIndex < reviewState.clauses.length - 1) {
       setTimeout(() => loadReviewClause(reviewState.currentIndex + 1), 300);
     }
-  } else {
-    showToast('保存失败', 'error');
+  } catch (e) {
+    showToast('保存失败: ' + (e.message || '未知错误'), 'error');
   }
 }
 
