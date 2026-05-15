@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import Response
@@ -13,7 +15,6 @@ from app.config import UPLOAD_DIR, PAGE_IMAGES_DIR
 from app.database import get_connection
 from app.routers.dependencies import get_current_user, optional_user, require_admin
 from app.schemas.schemas import DocumentResponse, DocumentListResponse
-from app.services.ocr_service import crop_figure, extract_caption
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -46,12 +47,105 @@ def _doc_from_row(row):
         pages_total=getattr(row, "pages_total", 0),
         pages_processed=getattr(row, "pages_processed", 0),
         status=row.status,
-        created_at=str(row.created_at) if row.created_at else ""
+        created_at=str(row.created_at) if row.created_at else "",
+        content_md=getattr(row, "content_md", None),
+        md_status=getattr(row, "md_status", None),
     )
 
 
+_PADDLE_BATCH_SIZE = 5  # pages per subprocess instance before GPU memory release
+
+
+def _ocr_with_paddle(doc_id: int, total_pages: int, page_img_dir: Path) -> str:
+    """Run PaddleOCR via subprocess in batches.
+
+    Each batch spawns a fresh subprocess so GPU memory is released between
+    batches, avoiding OOM on 6 GB cards due to PyTorch memory fragmentation.
+    """
+    paddle_script = Path(__file__).resolve().parent.parent / "services" / "paddle_worker.py"
+    if not paddle_script.exists():
+        logger.warning("文档 %d: paddle_worker.py 不存在, 返回空内容", doc_id)
+        return ""
+
+    all_page_mds: dict[int, str] = {}
+    batch_size = _PADDLE_BATCH_SIZE
+
+    for batch_start in range(1, total_pages + 1, batch_size):
+        batch_end = min(batch_start + batch_size - 1, total_pages)
+        logger.info("文档 %d: PaddleOCR 批次 %d-%d / %d",
+                     doc_id, batch_start, batch_end, total_pages)
+
+        proc = subprocess.Popen(
+            [sys.executable, str(paddle_script), "--gpu-memory-fraction", "0.85"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        try:
+            # Wait for READY signal
+            ready_line = proc.stdout.readline().strip()
+            if ready_line != "READY":
+                stderr_data = proc.stderr.read() if proc.stderr else ""
+                logger.error("Paddle worker not ready: %s (got: %r)",
+                             stderr_data[:300], ready_line)
+                for p in range(batch_start, batch_end + 1):
+                    all_page_mds[p] = ""
+                proc.kill()
+                continue
+
+            for page_num in range(batch_start, batch_end + 1):
+                page_path = str(page_img_dir / f"{page_num}.jpg")
+                if not os.path.exists(page_path):
+                    logger.warning("文档 %d: 第 %d 页图片不存在 %s", doc_id, page_num, page_path)
+                    all_page_mds[page_num] = ""
+                    continue
+
+                proc.stdin.write(json.dumps({"page_path": page_path}, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+
+                line = proc.stdout.readline()
+                if not line:
+                    logger.warning("文档 %d: 第 %d 页无响应", doc_id, page_num)
+                    all_page_mds[page_num] = ""
+                    continue
+
+                result = json.loads(line)
+                if result.get("error"):
+                    logger.warning("文档 %d: 第 %d 页错误: %s", doc_id, page_num, result["error"])
+                    all_page_mds[page_num] = ""
+                else:
+                    all_page_mds[page_num] = result.get("page_markdown", "") or ""
+
+                _set_status(doc_id, "processing",
+                           pages_total=total_pages, pages_processed=page_num)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.wait(timeout=120)
+
+        logger.info("文档 %d: 批次 %d-%d 完成, 子进程退出 → GPU 显存已释放",
+                     doc_id, batch_start, batch_end)
+
+    # Assemble final markdown with page markers.
+    # Marker <!-- page=N --> follows page N content, so the front-end parser
+    # correctly assigns entityPage=N to the content before it.
+    sorted_pages = sorted(all_page_mds.items())  # (page_num, md) tuples
+    result = ""
+    for i, (page_num, md) in enumerate(sorted_pages):
+        if i > 0:
+            result += f"\n\n<!-- page={i} -->\n\n"
+        result += md or f"*[第 {page_num} 页 OCR 未识别到文本]*"
+    return result
+
+
 def process_document(doc_id: int, file_path: str):
-    """Phase 1: PDF → OCR → Markdown assembly → save content_md.
+    """Phase 1: PDF → PaddleOCR → Markdown → save content_md.
     Clause structuring (Phase 2) happens when admin triggers POST /{doc_id}/structure."""
     _set_status(doc_id, "processing")
 
@@ -77,109 +171,51 @@ def process_document(doc_id: int, file_path: str):
     if fig_cleanup_dir.exists():
         shutil.rmtree(fig_cleanup_dir, ignore_errors=True)
 
-    from app.services.ocr_service import (
-        pdf_to_images, process_pdf_page, start_paddle_worker,
-    )
-
+    # Render PDF pages to JPEG for frontend preview
     import fitz
     pdf_doc = fitz.open(file_path)
     total_pages = len(pdf_doc)
+
+    page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
+    page_img_dir.mkdir(parents=True, exist_ok=True)
+
+    for page_idx in range(total_pages):
+        page = pdf_doc[page_idx]
+        pix = page.get_pixmap(dpi=200)
+        from PIL import Image as PILImage
+        img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        img.save(str(page_img_dir / f"{page_idx + 1}.jpg"), "JPEG", quality=85)
     pdf_doc.close()
 
-    logger.info("文档 %d: %d 页", doc_id, total_pages)
+    logger.info("文档 %d: %d 页 — 页面预览图已渲染", doc_id, total_pages)
     _set_status(doc_id, "processing", pages_total=total_pages)
 
-    start_paddle_worker()
+    # GLM-OCR as default, fallback to PaddleOCR
+    logger.info("文档 %d: 使用 GLM-OCR …", doc_id)
+    try:
+        from app.services.glm_ocr_service import convert_images_to_markdown
+        page_paths = [str(page_img_dir / f"{i+1}.jpg") for i in range(total_pages)]
+        content_md = convert_images_to_markdown(page_paths)
+        logger.info("文档 %d: GLM-OCR 完成, %d 字", doc_id, len(content_md))
+    except Exception:
+        logger.exception("GLM-OCR 失败, 回退到 PaddleOCR")
+        content_md = _ocr_with_paddle(doc_id, total_pages, page_img_dir)
 
+    # Build page_map (1-based index — entity page numbers no longer captured)
+    page_map = {str(i): i for i in range(1, total_pages + 1)}
+
+    # Save to DB
     conn = get_connection()
     try:
-        page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
-        page_img_dir.mkdir(parents=True, exist_ok=True)
-        page_markdowns = []
-
-        images = pdf_to_images(file_path)
-        for page_idx, img in enumerate(images):
-            page_num = page_idx + 1
-            img.save(str(page_img_dir / f"{page_num}.jpg"), "JPEG", quality=85)
-
-            img_path = str(page_img_dir / f"{page_num}.jpg")
-            result = process_pdf_page(img_path, page_num)
-
-            if result.get("error"):
-                logger.error("Page %d error: %s", page_num, result["error"])
-                continue
-
-            text_blocks = result.get("text_blocks", [])
-            layout_regions = result.get("layout_regions", [])
-
-            # Skip blank/near-blank pages
-            total_chars = sum(len(tb.get("text", "")) for tb in text_blocks)
-            if len(text_blocks) < 3 or total_chars < 50:
-                logger.info("Page %d skipped (blank: %d blocks, %d chars)",
-                            page_num, len(text_blocks), total_chars)
-                conn.execute(
-                    text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                    {"processed": page_num, "id": doc_id}
-                )
-                conn.commit()
-                continue
-
-            # Process figures (tables, figures, equations for display in search results)
-            figure_regions = [
-                r for r in layout_regions
-                if r["type"] in ("figure", "table", "equation", "image")
-            ]
-            if figure_regions:
-                fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
-                fig_save_dir.mkdir(parents=True, exist_ok=True)
-                from app.services.ocr_service import crop_figure, extract_caption
-                from PIL import Image as PILImage
-                page_img_pil = PILImage.open(img_path)
-                for fig_idx, fig in enumerate(figure_regions):
-                    try:
-                        caption = extract_caption(fig["type"], layout_regions, fig["bbox"])
-                        fig_img = crop_figure(page_img_pil, fig["bbox"])
-                        fig_result = conn.execute(
-                            text("INSERT INTO figures (doc_id, page_number, bbox_json, caption, figure_type) VALUES (:doc_id, :page_number, :bbox_json, :caption, :figure_type)"),
-                            {"doc_id": doc_id, "page_number": page_num,
-                             "bbox_json": json.dumps(fig["bbox"]),
-                             "caption": caption, "figure_type": fig["type"]}
-                        )
-                        fig_db_id = fig_result.lastrowid
-                        fig_image_path = fig_save_dir / f"{fig_db_id}.jpg"
-                        fig_img.save(str(fig_image_path), "JPEG", quality=85)
-                        conn.execute(
-                            text("UPDATE figures SET image_path = :path WHERE id = :id"),
-                            {"path": str(fig_image_path), "id": fig_db_id}
-                        )
-                        conn.commit()
-                    except Exception as e:
-                        logger.error("Figure crop failed page %d: %s", page_num, e)
-
-            # Get page markdown from paddle result
-            page_md = result.get("page_markdown", "")
-            if not page_md:
-                # Fallback: concatenate text blocks
-                parts = [tb.get("text", "") for tb in text_blocks if tb.get("text")]
-                page_md = "\n\n".join(parts)
-
-            page_markdowns.append(f"<!-- page={page_num} -->\n\n{page_md}")
-
-            conn.execute(
-                text("UPDATE documents SET pages_processed = :processed WHERE id = :id"),
-                {"processed": page_num, "id": doc_id}
-            )
-            conn.commit()
-
-        # Save full document markdown
-        full_md = "\n\n---\n\n".join(page_markdowns)
         conn.execute(
-            text("UPDATE documents SET content_md = :md, md_status = 'pending', page_count = :count WHERE id = :id"),
-            {"md": full_md, "count": total_pages, "id": doc_id}
+            text("UPDATE documents SET content_md = :md, md_status = 'pending', "
+                 "page_count = :count, page_map = :page_map WHERE id = :id"),
+            {"md": content_md, "count": total_pages,
+             "page_map": json.dumps(page_map), "id": doc_id}
         )
         conn.commit()
-        logger.info("Document %d: saved %d chars of markdown, md_status=pending",
-                     doc_id, len(full_md))
+        logger.info("文档 %d: 保存 %d 字 Markdown, md_status=pending",
+                     doc_id, len(content_md))
     finally:
         conn.close()
 
@@ -407,8 +443,30 @@ def get_document_status(doc_id: int, user: dict = Depends(get_current_user)):
 
 @router.get("/{doc_id}/page/{page_num}")
 def get_page_image(doc_id: int, page_num: int, user: dict = Depends(optional_user)):
-    """Return a specific PDF page as a JPEG image."""
-    img_path = PAGE_IMAGES_DIR / str(doc_id) / f"{page_num}.jpg"
+    """Return a specific PDF page as a JPEG image.
+
+    ``page_num`` 为实体页码（文档印刷页码），通过 page_map 映射到文件索引。
+    """
+    # 通过 page_map 查找实际文件索引
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT page_map FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row and row.page_map:
+        page_map = json.loads(row.page_map)
+        file_index = page_map.get(str(page_num))
+    else:
+        file_index = page_num
+
+    if file_index is None:
+        raise HTTPException(status_code=404, detail="Page number mapping not found")
+
+    img_path = PAGE_IMAGES_DIR / str(doc_id) / f"{file_index}.jpg"
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="Page image not found")
     data = img_path.read_bytes()
@@ -433,9 +491,19 @@ def get_figure_image(doc_id: int, figure_id: int, user: dict = Depends(optional_
     return Response(content=data, media_type="image/jpeg")
 
 
+@router.get("/{doc_id}/marker-image/{name}")
+def get_marker_image(doc_id: int, name: str, user: dict = Depends(optional_user)):
+    """Serve an image extracted by Marker from the PDF."""
+    img_path = PAGE_IMAGES_DIR / str(doc_id) / "marker_images" / name
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Marker image not found")
+    data = img_path.read_bytes()
+    return Response(content=data, media_type="image/jpeg")
+
+
 # ── Clause Review / Audit (Admin) ──
 
-from app.schemas.schemas import ClauseUpdateRequest, MdUpdateRequest
+from app.schemas.schemas import ClauseUpdateRequest, MdUpdateRequest, ReviewStateUpdate
 
 
 @router.get("/{doc_id}/clauses")
@@ -705,5 +773,45 @@ def update_document_markdown(doc_id: int, req: MdUpdateRequest, user: dict = Dep
         )
         conn.commit()
         return {"message": "Markdown saved and marked as reviewed"}
+    finally:
+        conn.close()
+
+
+@router.get("/{doc_id}/review-state")
+def get_review_state(doc_id: int, user: dict = Depends(require_admin)):
+    """获取文档审核进度状态（章节划分、编辑内容等）。"""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT review_state FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        state = row.review_state
+        return {"review_state": json.loads(state) if state else None}
+    finally:
+        conn.close()
+
+
+@router.put("/{doc_id}/review-state")
+def save_review_state(doc_id: int, req: ReviewStateUpdate, user: dict = Depends(require_admin)):
+    """保存文档审核进度状态。"""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        try:
+            json.loads(req.review_state)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="review_state must be valid JSON")
+        conn.execute(
+            text("UPDATE documents SET review_state = :state WHERE id = :id"),
+            {"state": req.review_state, "id": doc_id}
+        )
+        conn.commit()
+        return {"message": "Review state saved"}
     finally:
         conn.close()
