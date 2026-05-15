@@ -4,9 +4,6 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 
-# PaddlePaddle oneDNN compatibility — set before any paddle/paddleocr import
-os.environ.setdefault("DNNL_DEFAULT_DLL", "OFF")
-os.environ.setdefault("FLAGS_use_mkldnn", "0")
 UPLOAD_DIR = DATA_DIR / "uploads"
 
 PAGE_IMAGES_DIR = DATA_DIR / "page_images"
@@ -70,13 +67,14 @@ TYPESENSE_COLLECTION = os.getenv("TYPESENSE_COLLECTION", "clauses")
 OCR_LANG = "ch"
 OCR_DPI = 200
 
-# ── PaddlePaddle GPU config ──
-PADDLE_GPU_MEMORY_FRACTION = float(os.getenv("PADDLE_GPU_MEMORY_FRACTION", "0.5"))
-
 # DeepSeek API (optional — AI summary will be unavailable without it)
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-v4-flash"
+
+# GLM-OCR (local — default PDF→Markdown OCR engine)
+GLM_OCR_MODEL = os.getenv("GLM_OCR_MODEL", "zai-org/GLM-OCR")
+GLM_OCR_PORT = int(os.getenv("GLM_OCR_PORT", "8080"))
 
 # Term library path (for OCR correction)
 TERM_LIBRARY_PATH = DATA_DIR / "term_library" / "term_library.json"
