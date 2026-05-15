@@ -8,9 +8,8 @@ bcrypt>=4.0.0
 httpx>=0.27.0
 sqlalchemy>=2.0.0
 
-# ── OCR pipeline ──
-paddleocr>=2.9.0
-paddlepaddle-gpu==3.2.2
+# ── OCR pipeline (Marker: Surya OCR + layout + Texify) ──
+marker-pdf[full]
 PyMuPDF>=1.24.0
 
 # ── Vector embedding ──
@@ -24,3 +23,6 @@ typesense>=0.17.0
 
 # ── MySQL ──
 pymysql>=1.1.0
+
+# ── PDF → Markdown via GLM-OCR (local OCR engine, vLLM backend) ──
+glmocr[selfhosted]

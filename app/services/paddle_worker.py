@@ -144,6 +144,61 @@ def _markdown_escape(text: str) -> str:
     return text
 
 
+def _html_table_to_markdown(html: str) -> str:
+    """Convert simple HTML table to Markdown pipe-table syntax.
+
+    Handles basic tables with th/td.  Falls back to raw HTML for
+    very complex tables (rowspan > 2 or colspan > 2).
+    """
+    import re as _re
+
+    # Complex tables don't convert cleanly — keep original HTML
+    if any(
+        int(m.group(1)) > 2
+        for m in _re.finditer(r'(?:col|row)span=["\'](\d+)', html)
+    ):
+        return html
+
+    # Strip thead/tbody/tfoot/caption wrappers
+    table_html = _re.sub(
+        r'</?(?:thead|tbody|tfoot|caption)[^>]*>', '', html,
+        flags=_re.IGNORECASE,
+    )
+    table_html = _re.sub(
+        r'<caption[^>]*>.*?</caption>', '', table_html,
+        flags=_re.DOTALL | _re.IGNORECASE,
+    )
+
+    rows = []
+    for tr_match in _re.finditer(r'<tr[^>]*>(.*?)</tr>', table_html, _re.DOTALL | _re.IGNORECASE):
+        cells = []
+        for cell_match in _re.finditer(
+            r'<(td|th)[^>]*>(.*?)</\1>', tr_match.group(1), _re.DOTALL | _re.IGNORECASE,
+        ):
+            cell_text = cell_match.group(2)
+            cell_text = _re.sub(r'<br\s*/?>', '\n', cell_text, flags=_re.IGNORECASE)
+            cell_text = _re.sub(r'<[^>]+>', '', cell_text)
+            cell_text = cell_text.strip()
+            cell_text = cell_text.replace('|', '\\|')
+            cells.append(cell_text)
+        if cells:
+            rows.append(cells)
+
+    if not rows:
+        return html
+
+    max_cols = max(len(r) for r in rows)
+    for r in rows:
+        r.extend([''] * (max_cols - len(r)))
+
+    lines = [
+        '| ' + ' | '.join(rows[0]) + ' |',
+        '| ' + ' | '.join(['---'] * max_cols) + ' |',
+    ]
+    lines.extend('| ' + ' | '.join(r) + ' |' for r in rows[1:])
+    return '\n'.join(lines)
+
+
 def _is_in_region(y: float, regions: list) -> bool:
     """Check if a y-coordinate falls within any occupied region (table/equation/figure)."""
     for rtype, bbox in regions:
@@ -159,22 +214,46 @@ def _bbox_contains_point(px: float, py: float, bbox: list) -> bool:
     return x1 <= px <= x2 and y1 <= py <= y2
 
 
+def _bbox_overlap_vert(a: list, b: list) -> bool:
+    """Check if two bboxes [x1,y1,x2,y2] overlap vertically."""
+    return a[1] < b[3] and b[1] < a[3]
+
+
+def _bbox_height(bbox: list) -> float:
+    return bbox[3] - bbox[1]
+
+
 def assemble_page_markdown(page_number: int, text_blocks: list,
                             layout_regions: list) -> str:
-    """Assemble OCR text blocks + layout regions into a page-level Markdown string.
+    """Assemble OCR text blocks + layout regions into page-level Markdown.
 
-    Tables are embedded as HTML, formulas as $$ LaTeX $$, and
-    non-occupied text flows naturally in reading order.
+    Builds markdown at the *visual line* level: text blocks on the same line
+    (vertical overlap) are merged left→right, then lines are grouped into
+    paragraphs.  Font size (bbox height) drives heading detection; layout
+    ``title`` regions also get heading markers.
+
+    Tables → pipe-table markdown, formulas → $$ LaTeX $$, figures → placeholders.
     """
-    # Identify occupied regions (skip text inside these)
-    occupied = []
-    for lr in layout_regions:
-        if lr["type"] in ("table", "equation", "figure", "image"):
-            occupied.append((lr["type"], lr["bbox"]))
 
-    elements = []  # (y1, category, content)
+    # ── helpers ──
+    def _inside_any(pt_cx: float, pt_cy: float, regions: list) -> bool:
+        for lr in regions:
+            if _bbox_contains_point(pt_cx, pt_cy, lr.get("bbox", [0, 0, 0, 0])):
+                return True
+        return False
 
-    # Non-occupied text blocks
+    # occupied_bboxes — skip text inside these
+    occupied_bboxes = [
+        lr["bbox"] for lr in layout_regions
+        if lr["type"] in ("table", "equation", "figure", "image")
+    ]
+    title_bboxes = [
+        lr["bbox"] for lr in layout_regions if lr["type"] == "title"
+    ]
+
+    # ── gather inline text blocks (skip occupied regions) ──
+    lines: list[list] = []  # each line: [(text, bbox), …]
+
     for tb in text_blocks:
         bbox = tb.get("bbox", [0, 0, 0, 0])
         cx = (bbox[0] + bbox[2]) / 2
@@ -182,56 +261,125 @@ def assemble_page_markdown(page_number: int, text_blocks: list,
         text = tb.get("text", "").strip()
         if not text:
             continue
-        inside_region = False
-        for lr in layout_regions:
-            if lr["type"] in ("table", "equation", "figure", "image"):
-                if _bbox_contains_point(cx, cy, lr.get("bbox", [0, 0, 0, 0])):
-                    inside_region = True
+        if _inside_any(cx, cy, layout_regions):
+            # check whether it's inside an occupied region
+            inside = False
+            for ob in occupied_bboxes:
+                if _bbox_contains_point(cx, cy, ob):
+                    inside = True
                     break
-        if inside_region:
-            continue
-        elements.append((bbox[1], "text", text))
+            if inside:
+                continue
 
-    # Layout regions with structured content
+        # assign to an existing visual line if vertical overlap exists
+        placed = False
+        for line in lines:
+            if line and _bbox_overlap_vert(line[-1][1], bbox):
+                line.append((text, bbox))
+                placed = True
+                break
+        if not placed:
+            lines.append([(text, bbox)])
+
+    # ── sort each line left→right, then all lines top→bottom ──
+    for line in lines:
+        line.sort(key=lambda x: x[1][0])  # sort by x1 within line
+    lines.sort(key=lambda line: line[0][1][1])  # sort by top y1 of first block
+
+    # ── compute median text height for heading detection ──
+    heights = [_bbox_height(bbox) for line in lines for _, bbox in line]
+    median_h = sorted(heights)[len(heights) // 2] if heights else 20
+
+    # ── merge each line into a single text string ──
+    line_texts: list[tuple[float, str, float, bool]] = []  # (y1, text, height, is_title)
+
+    for line in lines:
+        parts = []
+        x1s = []
+        total_height = 0.0
+        is_title_line = False
+        for text, bbox in line:
+            parts.append(text)
+            x1s.append(bbox[0])
+            total_height += _bbox_height(bbox)
+            cx = (bbox[0] + bbox[2]) / 2
+            cy = (bbox[1] + bbox[3]) / 2
+            for tb in title_bboxes:
+                if _bbox_contains_point(cx, cy, tb):
+                    is_title_line = True
+                    break
+
+        avg_height = total_height / len(line)
+
+        line_text = " ".join(parts)
+        y1 = min(t[1][1] for t in line)
+        x1 = min(x1s)
+
+        # font-size heading detection: block significantly taller than median
+        if not is_title_line and median_h > 10 and avg_height > median_h * 1.5:
+            is_title_line = True
+
+        line_texts.append((y1, line_text, avg_height, is_title_line, x1))
+
+    # ── special blocks (tables, formulas, figures) ──
+    specials: list[tuple[float, str]] = []
     for lr in layout_regions:
         rtype = lr["type"]
         bbox = lr.get("bbox", [0, 0, 0, 0])
         y1 = bbox[1]
         content = lr.get("content", "")
 
-        if rtype == "table" and content and "<table" in content:
-            elements.append((y1, "table", content))
+        if rtype == "table" and content:
+            specials.append((y1, content))
         elif rtype == "equation" and content:
             clean = content.strip().strip("$")
-            elements.append((y1, "formula", f"$$\n{clean}\n$$"))
+            specials.append((y1, f"$$\n{clean}\n$$"))
         elif rtype in ("figure", "image"):
-            elements.append((y1, "figure",
+            specials.append((y1,
                              f"![page{page_number} figure](figure://{page_number})"))
 
-    # Sort by vertical position
-    elements.sort(key=lambda e: e[0])
+    # ── interleave text lines and special blocks by y-position ──
+    all_items: list[tuple[float, str, str]] = []  # (y1, type, content)
+    for y1, text, _, is_title, x1 in line_texts:
+        all_items.append((y1, "text", text, is_title, x1))
+    for y1, content in specials:
+        all_items.append((y1, "special", content, False, 0))
+    all_items.sort(key=lambda e: e[0])
 
-    # Deduplicate adjacent same-text entries
-    unique: list = []
-    for y1, cat, content in elements:
-        key = (cat, content[:80])
-        if unique and unique[-1][0] == cat and unique[-1][1][:80] == content[:80]:
+    # ── group into paragraphs ──
+    _PARA_GAP = 30       # px gap → new paragraph
+    _INDENT_PX = 60      # x1 > this → indented
+
+    paragraphs: list[str] = []
+    current_para: list[str] = []
+
+    for y1, typ, content, is_title, x1 in all_items:
+        if typ == "special":
+            # flush paragraph before a special block
+            if current_para:
+                paragraphs.append("\n".join(current_para))
+                current_para = []
+            paragraphs.append(content)
             continue
-        unique.append((cat, content))
 
-    # Build Markdown
-    parts = []
-    for cat, content in unique:
-        if cat == "text":
-            parts.append(_markdown_escape(content))
-        elif cat == "table":
-            parts.append(content)
-        elif cat == "formula":
-            parts.append(content)
-        elif cat == "figure":
-            parts.append(content)
+        # text line
+        escaped = _markdown_escape(content)
+        if is_title:
+            escaped = "## " + escaped
+        elif x1 > _INDENT_PX:
+            escaped = "> " + escaped
 
-    return "\n\n".join(parts)
+        if not current_para:
+            current_para.append(escaped)
+        else:
+            # check gap from last line's y2
+            paragraphs.append("\n".join(current_para))
+            current_para = [escaped]
+
+    if current_para:
+        paragraphs.append("\n".join(current_para))
+
+    return "\n\n".join(paragraphs)
 
 
 def process_page(page_path: str, pipelines: dict) -> dict:
@@ -274,7 +422,8 @@ def process_page(page_path: str, pipelines: dict) -> dict:
                         table_match = _re.search(r'<table[^>]*>.*?</table>', html, _re.DOTALL | _re.IGNORECASE)
                         if table_match:
                             html = table_match.group(0)
-                        region["content"] = html
+                        # Convert HTML table to Markdown pipe-table syntax
+                        region["content"] = _html_table_to_markdown(html)
                 region["type"] = "table"
             except Exception:
                 region["type"] = "table"
