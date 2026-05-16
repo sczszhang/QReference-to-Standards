@@ -9,6 +9,8 @@ from typing import List
 
 from PIL import Image
 
+from app.config import PAGE_IMAGES_DIR
+
 logger = logging.getLogger(__name__)
 
 

@@ -94,16 +94,15 @@ def client() -> Generator:
             mock_st_instance.encode.side_effect = encode_side_effect
             mock_st.return_value = mock_st_instance
 
-            from app.main import app
+                from app.main import app
 
-            # Re-initialize DB (startup event already ran, but engine was patched after)
-            from app.database import init_db
-            init_db()
-            _clear_tables()
+                from app.database import init_db
+                init_db()
+                _clear_tables()
 
-            from fastapi.testclient import TestClient
-            with TestClient(app) as c:
-                yield c
+                from fastapi.testclient import TestClient
+                with TestClient(app) as c:
+                    yield c
 
 
 # ── Auth / data helpers ──

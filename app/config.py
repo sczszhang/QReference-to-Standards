@@ -67,6 +67,9 @@ TYPESENSE_COLLECTION = os.getenv("TYPESENSE_COLLECTION", "clauses")
 OCR_LANG = "ch"
 OCR_DPI = 200
 
+# ── PaddlePaddle GPU config ──
+PADDLE_GPU_MEMORY_FRACTION = float(os.getenv("PADDLE_GPU_MEMORY_FRACTION", "0.5"))
+
 # DeepSeek API (optional — AI summary will be unavailable without it)
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
