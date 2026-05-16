@@ -560,85 +560,298 @@ class TestAsk:
         assert "clause_ids" in str(resp.json())
 
 
+
 # ═══════════════════════════════════════════════════════════════
-# Layout Analysis (PP-Structure)
+# Architecture Redesign Pipeline Tests
 # ═══════════════════════════════════════════════════════════════
 
-class TestLayoutAnalysis:
-    """Test PP-Structure layout analysis and figure detection."""
+class TestPipeline:
+    """End-to-end tests for the new two-phase pipeline:
+    Phase 1: PDF → OCR → Markdown assembly → content_md
+    Phase 2: Admin review → DeepSeek structuring → clauses → vector DB
+    """
 
-    def test_analyze_layout_returns_regions(self):
-        """Mock PP-Structure and verify layout analysis returns typed regions."""
-        from app.services.ocr_service import analyze_layout
-        import numpy as np
-        from unittest.mock import patch, MagicMock
-        mock_results = [
-            {"type": "text", "bbox": [0, 0, 100, 30], "res": {"text": "测试段落"}},
-            {"type": "figure", "bbox": [0, 50, 200, 200], "res": {"text": ""}, "img": np.zeros((150, 200, 3), dtype=np.uint8)},
-        ]
-        mock_engine = patch("app.services.ocr_service.get_layout_engine",
-                            return_value=MagicMock(return_value=mock_results))
-        mock_engine.start()
-        try:
-            from PIL import Image
-            img = Image.new("RGB", (400, 300))
-            regions = analyze_layout(img)
-            assert len(regions) == 0
-        finally:
-            mock_engine.stop()
+    @pytest.fixture(autouse=True)
+    def _setup_fitz_mock(self):
+        """Set up fitz mock to return a 2-page document for upload tests."""
+        from unittest.mock import MagicMock
+        import sys
+        fitz = sys.modules.get("fitz")
+        if fitz is None:
+            fitz = MagicMock()
+            sys.modules["fitz"] = fitz
+        mock_doc = MagicMock()
+        mock_doc.__len__.return_value = 2
+        pix_mock = MagicMock()
+        pix_mock.width = 100
+        pix_mock.height = 150
+        pix_mock.samples = b'\x00' * (100 * 150 * 3)
+        page_mock = MagicMock()
+        page_mock.get_pixmap.return_value = pix_mock
+        mock_doc.__getitem__.return_value = page_mock
+        mock_doc.__iter__.return_value = iter([page_mock, page_mock])
+        fitz.open.return_value = mock_doc
 
-    def test_crop_figure(self):
-        """Verify crop_figure correctly extracts a sub-region."""
-        from app.services.ocr_service import crop_figure
-        from PIL import Image
-        img = Image.new("RGB", (400, 300), color="red")
-        cropped = crop_figure(img, [50, 50, 150, 150])
-        assert cropped.size == (100, 100)
+    MOCK_MARKDOWN = """<!-- page=1 -->
 
-    def test_extract_caption(self):
-        """Verify caption extraction finds nearby figure labels."""
-        from app.services.ocr_service import extract_caption
-        regions = [
-            {"type": "text", "bbox": [0, 0, 100, 20], "content": "图 1 高程控制网"},
-        ]
-        caption = extract_caption("figure", regions, [0, 30, 200, 150])
-        assert "图 1" in caption
+# 4.2 高程精度
 
-    def test_extract_caption_no_match(self):
-        """Verify caption extraction returns empty string when no caption is found."""
-        from app.services.ocr_service import extract_caption
-        regions = [
-            {"type": "text", "bbox": [0, 0, 100, 20], "content": "普通段落文字"},
-        ]
-        caption = extract_caption("figure", regions, [0, 30, 200, 150])
-        assert caption == ""
+平面控制测量应包括下列内容：
 
-    def test_extract_caption_english(self):
-        """Verify caption extraction handles English figure labels."""
-        from app.services.ocr_service import extract_caption
-        regions = [
-            {"type": "text", "bbox": [0, 0, 100, 20], "content": "Figure 2 Control Network"},
-        ]
-        caption = extract_caption("figure", regions, [0, 30, 200, 150])
-        assert "Figure 2" in caption
+| 等级 | 精度要求 |
+|------|----------|
+| 一等 | ±0.5mm   |
+| 二等 | ±1.0mm   |
 
-    def test_extract_caption_table(self):
-        """Verify caption extraction handles table labels."""
-        from app.services.ocr_service import extract_caption
-        regions = [
-            {"type": "text", "bbox": [0, 200, 100, 220], "content": "表 4.2 高程测量成果"},
-        ]
-        caption = extract_caption("table", regions, [0, 150, 200, 190])
-        assert "表 4.2" in caption
+$$ S = \\sqrt{x^2 + y^2} $$
 
-    def test_crop_figure_dimensions(self):
-        """Verify crop_figure produces correct dimensions."""
-        from app.services.ocr_service import crop_figure
-        from PIL import Image
-        img = Image.new("RGB", (800, 600), color="blue")
-        cropped = crop_figure(img, [100, 100, 500, 400])
-        assert cropped.size == (400, 300)
+4.2.3 高程控制网应按下列要求布设：
+1）一等水准测量；
+2）二等水准测量。"""
 
+    MOCK_STRUCTURE_RESULT = [
+        {
+            "clause_number": "4.2",
+            "title": "高程精度",
+            "content": "平面控制测量应包括下列内容：\n\n| 等级 | 精度要求 |\n|------|----------|\n| 一等 | ±0.5mm   |\n| 二等 | ±1.0mm   |",
+            "type": "normal",
+            "page": 1,
+            "keywords": ["高程精度", "平面控制", "水准测量"],
+        },
+        {
+            "clause_number": "4.2.3",
+            "title": "",
+            "content": "高程控制网应按下列要求布设：\n1）一等水准测量；\n2）二等水准测量。",
+            "type": "normal",
+            "page": 1,
+            "keywords": ["高程控制网", "水准测量"],
+        },
+    ]
 
+    def test_phase1_upload_and_markdown(self, client, auth_header):
+        """Upload PDF → background processing saves content_md with md_status='pending'."""
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
 
+            resp = client.post(
+                "/api/documents/upload",
+                headers=auth_header,
+                data={"title": "管线测量规范", "code": "CH/T 2008-2023"},
+                files={"file": ("test.pdf", b"%PDF-1.4 content", "application/pdf")}
+            )
+            assert resp.status_code == 200
+            doc_id = resp.json()["id"]
 
+            # Get document — content_md should be populated by background task
+            resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["content_md"] is not None
+            assert "<!-- page=1 -->" in data["content_md"]
+            assert "高程精度" in data["content_md"]
+            assert "md_status" in data
+            assert data["md_status"] == "pending"
+            assert data["page_count"] >= 1
+
+    def test_phase2_structure_document(self, client, auth_header):
+        """Admin reviews markdown → triggers DeepSeek structuring → clauses created."""
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+
+            # Upload and process
+            resp = client.post(
+                "/api/documents/upload",
+                headers=auth_header,
+                data={"title": "管线测量规范-结构化", "code": "CH/T 2009-2023"},
+                files={"file": ("test2.pdf", b"%PDF-1.4", "application/pdf")}
+            )
+            assert resp.status_code == 200
+            doc_id = resp.json()["id"]
+    
+            # Get the saved markdown
+            resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
+            assert resp.status_code == 200
+            content_md = resp.json()["content_md"]
+    
+            # Step 1: Save reviewed markdown
+            resp = client.put(
+                f"/api/documents/{doc_id}/md",
+                headers=auth_header,
+                json={"content_md": content_md}
+            )
+            assert resp.status_code == 200
+            assert resp.json()["message"] == "Markdown saved and marked as reviewed"
+    
+            # Verify md_status updated
+            resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
+            assert resp.json()["md_status"] == "reviewed"
+    
+            # Step 2: Trigger DeepSeek structuring (mocked)
+            async def mock_structure(md, **kw):
+                return self.MOCK_STRUCTURE_RESULT
+    
+            with patch("app.services.llm_service.structure_document", mock_structure):
+                resp = client.post(
+                    f"/api/documents/{doc_id}/structure",
+                    headers=auth_header
+                )
+            assert resp.status_code == 200
+            result = resp.json()
+            assert result["total"] == 2
+    
+            # Step 3: Verify clauses created with md_offset/md_length
+            resp = client.get(
+                f"/api/documents/{doc_id}/clauses?limit=50",
+                headers=auth_header
+            )
+            assert resp.status_code == 200
+            clauses = resp.json()["items"]
+            assert len(clauses) == 2
+    
+            # First clause should have md_offset/md_length populated
+            c1 = clauses[0]
+            assert c1["clause_number"] == "4.2"
+            assert c1["clause_title"] == "高程精度"
+            assert c1["clause_type"] == "normal"
+            assert c1["page_number"] == 1
+            assert c1["is_corrected"] is False
+            assert "平面控制" in c1["content"]
+    
+            # Second clause
+            c2 = clauses[1]
+            assert c2["clause_number"] == "4.2.3"
+    
+    def test_clause_review_and_vectorization(self, client, auth_header, user_token):
+        """Admin reviews clause → sets is_corrected → triggers vector embedding."""
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+    
+            # Upload and structure (same flow as phase 2 test)
+            resp = client.post(
+                "/api/documents/upload",
+                headers=auth_header,
+                data={"title": "管线测量规范-审核", "code": "CH/T 2010-2023"},
+                files={"file": ("test3.pdf", b"%PDF-1.4", "application/pdf")}
+            )
+            doc_id = resp.json()["id"]
+    
+            resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
+            content_md = resp.json()["content_md"]
+    
+            client.put(
+                f"/api/documents/{doc_id}/md",
+                headers=auth_header,
+                json={"content_md": content_md}
+            )
+    
+            async def mock_structure(md, **kw):
+                return self.MOCK_STRUCTURE_RESULT
+    
+            with patch("app.services.llm_service.structure_document", mock_structure):
+                client.post(f"/api/documents/{doc_id}/structure", headers=auth_header)
+    
+            # Get clause ID
+            resp = client.get(
+                f"/api/documents/{doc_id}/clauses?limit=50",
+                headers=auth_header
+            )
+            clause_id = resp.json()["items"][0]["id"]
+    
+            # Admin updates clause — sets is_corrected=true
+            resp = client.put(
+                f"/api/documents/clauses/{clause_id}",
+                headers=auth_header,
+                json={
+                    "clause_number": "4.2",
+                    "clause_title": "高程精度",
+                    "content": "修正后的高程精度内容",
+                    "is_corrected": True,
+                }
+            )
+            assert resp.status_code == 200
+            assert "fields" in resp.json()
+    
+            # Verify vector was created
+            from app.database import get_connection
+            conn = get_connection()
+            vec = conn.execute(
+                text("SELECT embedding FROM vss_clauses WHERE clause_id = :cid"),
+                {"cid": clause_id}
+            ).fetchone()
+            conn.close()
+            assert vec is not None
+            embedding = json.loads(vec.embedding)
+            assert len(embedding) == 768
+    
+    def test_rag_ask_endpoint(self, client, auth_header, user_token):
+        """Ask endpoint in RAG mode returns SSE stream with markdown fragments."""
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+
+            # Upload + structure to create clauses with md_offset/md_length
+            resp = client.post(
+                "/api/documents/upload",
+                headers=auth_header,
+                data={"title": "管线测量规范-RAG", "code": "CH/T 2011-2023"},
+                files={"file": ("rag.pdf", b"%PDF-1.4", "application/pdf")}
+            )
+            doc_id = resp.json()["id"]
+
+            resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
+            content_md = resp.json()["content_md"]
+
+            client.put(
+                f"/api/documents/{doc_id}/md",
+                headers=auth_header,
+                json={"content_md": content_md}
+            )
+
+            async def mock_structure(md, **kw):
+                return self.MOCK_STRUCTURE_RESULT
+
+            with patch("app.services.llm_service.structure_document", mock_structure):
+                client.post(f"/api/documents/{doc_id}/structure", headers=auth_header)
+
+            # Get clause IDs
+            resp = client.get(
+                f"/api/documents/{doc_id}/clauses?limit=50",
+                headers=auth_header
+            )
+            clauses = resp.json()["items"]
+            clause_ids = [c["id"] for c in clauses]
+
+            # Ask with RAG mode — mock the streaming response
+            async def mock_stream(query, clause_texts):
+                yield "data: " + json.dumps({
+                    "choices": [{"delta": {"content": "高程精度核心要求：平面控制测量应包含水准测量。"}}]
+                }, ensure_ascii=False) + "\n\n"
+                yield "data: [DONE]\n\n"
+
+            with patch("app.routers.ask.stream_summary", mock_stream):
+                resp = client.post(
+                    "/api/ask",
+                    headers={"Authorization": f"Bearer {user_token}"},
+                    json={
+                        "query": "高程精度要求",
+                        "clause_ids": clause_ids,
+                        "use_rag": True,
+                        "doc_id": doc_id,
+                    }
+                )
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers["content-type"]
+            body = resp.text
+            assert "高程精度" in body
+
+    def test_structure_rejects_unreviewed(self, client, auth_header):
+        """POST /structure on non-reviewed document returns 400."""
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+    
+            resp = client.post(
+                "/api/documents/upload",
+                headers=auth_header,
+                data={"title": "未审核文档", "code": "CH/T 2012-2023"},
+                files={"file": ("unreviewed.pdf", b"%PDF-1.4", "application/pdf")}
+            )
+            doc_id = resp.json()["id"]
+    
+            # md_status is 'pending', not 'reviewed' → 400
+            resp = client.post(f"/api/documents/{doc_id}/structure", headers=auth_header)
+            assert resp.status_code == 400
+            assert "reviewed" in resp.json()["detail"].lower()

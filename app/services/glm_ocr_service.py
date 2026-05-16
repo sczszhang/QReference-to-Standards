@@ -22,7 +22,7 @@ def _get_converter():
     """
     global _converter
     if _converter is None:
-        logger.info("Loading GLM-OCR (first call — downloading model + starting vLLM)...")
+        logger.info("Loading GLM-OCR (MaaS cloud mode)...")
         from glmocr import GlmOcr
         _converter = GlmOcr()
         logger.info("GLM-OCR ready.")
@@ -49,8 +49,8 @@ def convert_images_to_markdown(image_paths: list[str]) -> str:
             continue
         try:
             result = converter.parse(path)
-            # glmocr returns an object with .text or .markdown attribute
-            text = getattr(result, 'text', None) or getattr(result, 'markdown', None) or ""
+            # PipelineResult.markdown_result contains the markdown text
+            text = getattr(result, 'markdown_result', None) or ""
             results.append(text.strip())
         except Exception:
             logger.exception("GLM-OCR page %d failed", i + 1)
