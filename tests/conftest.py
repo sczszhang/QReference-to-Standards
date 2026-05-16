@@ -78,8 +78,8 @@ def client() -> Generator:
     """FastAPI TestClient with mocked heavy dependencies."""
     from app.services import vector_service
 
-    with patch("app.routers.documents._ocr_with_paddle") as mock_paddle:
-        mock_paddle.return_value = ""
+    with patch("app.services.glm_ocr_service.convert_images_to_markdown") as mock_glm:
+        mock_glm.return_value = ""
 
         with patch.object(vector_service, "SentenceTransformer") as mock_st:
             mock_vec = MagicMock()

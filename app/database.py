@@ -256,6 +256,26 @@ def _ensure_columns():
     finally:
         conn.close()
 
+    # ── documents: review_state, page_map ──
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("review_state", "TEXT"),
+            ("page_map", "TEXT"),
+        ]:
+            if col_name not in doc_cols:
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on documents: %s", col_name, e)
+                    conn.rollback()
+    finally:
+        conn.close()
+
     # ── Ensure figures table exists (for databases created before this schema) ──
     if not inspector.has_table("figures"):
         metadata.tables["figures"].create(engine)

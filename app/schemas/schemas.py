@@ -90,6 +90,8 @@ class DocumentResponse(BaseModel):
     pages_processed: int = 0
     status: str
     created_at: str
+    content_md: Optional[str] = None
+    md_status: Optional[str] = None
 
 
 class DocumentListResponse(BaseModel):
@@ -164,3 +166,7 @@ class ClauseUpdateRequest(BaseModel):
 
 class MdUpdateRequest(BaseModel):
     content_md: str
+
+
+class ReviewStateUpdate(BaseModel):
+    review_state: str  # JSON string — 审核进度状态

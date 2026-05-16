@@ -110,19 +110,20 @@ function escapeRegex(str) {
 
 function renderMarkdown(text, docId) {
   if (typeof marked !== 'undefined') {
-    const withImages = text.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
-      (match, alt, figId) => {
-        const label = alt || '图表';
-        return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
-      }
-    );
-    // Wrap tables after marked rendering — marked.parse produces <table> elements
-    let html = marked.parse(withImages, { breaks: true });
-    html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
-    html = html.replace(/<\/table>/g, '</table></div>');
-    return html;
+    try {
+      const withImages = text.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
+        (match, alt, figId) => {
+          const label = alt || '图表';
+          return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
+        }
+      );
+      let html = marked.parse(withImages, { breaks: true });
+      html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
+      html = html.replace(/<\/table>/g, '</table></div>');
+      return html;
+    } catch (e) { /* fall through to plain text */ }
   }
-  return escapeHtml(text);
+  return escapeHtml(text).replace(/\n/g, '<br>');
 }
 
 function showToast(msg, type) {
@@ -1345,30 +1346,154 @@ function reviewZoom(factor) {
   document.getElementById('review-page-image').style.transform = `scale(${reviewState.zoomLevel})`;
 }
 
-// ── Markdown Review ──
+// ── Markdown Review (Chapter-based) ──
 
-let mdReviewState = { docId: null, pages: [], currentPage: 1, totalPages: 0, mdContent: {} };
+let mdReviewState = {
+    docId: null,
+    pages: [],          // [{entityPage, content}] — parsed from content_md
+    chapters: [],       // [{id, title, content, originalContent, entityPages, isEditing, isCollapsed, deleted}]
+    currentPage: null,  // entity page number currently shown in left panel
+    docPageCount: 0,    // actual PDF page count from document API
+    isDirty: false,
+};
 
 function initMdReviewModule() {
     const docSelect = document.getElementById('mdreview-doc-select');
-    const editToggle = document.getElementById('mdreview-edit-toggle');
-    const savePage = document.getElementById('mdreview-save-page');
-    const completeBtn = document.getElementById('mdreview-complete');
-    const prevPage = document.getElementById('mdreview-page-prev');
-    const nextPage = document.getElementById('mdreview-page-next');
-
     if (!docSelect) return;
 
     docSelect.addEventListener('change', e => {
         if (e.target.value) openMdReviewDocument(parseInt(e.target.value));
     });
-    editToggle.addEventListener('click', toggleMdReviewEditor);
-    savePage.addEventListener('click', saveMdReviewPage);
-    completeBtn.addEventListener('click', completeMdReview);
-    prevPage.addEventListener('click', () => mdReviewNav(-1));
-    nextPage.addEventListener('click', () => mdReviewNav(1));
 
+    document.getElementById('mdreview-page-prev').addEventListener('click', () => mdReviewPageNav(-1));
+    document.getElementById('mdreview-page-next').addEventListener('click', () => mdReviewPageNav(1));
+    document.getElementById('mdreview-save-state').addEventListener('click', saveReviewState);
+    document.getElementById('mdreview-complete').addEventListener('click', completeMdReview);
+
+    // Event delegation: chapter list actions
+    const list = document.getElementById('mdreview-chapter-list');
+    list.addEventListener('click', function (e) {
+        const actionBtn = e.target.closest('[data-action]');
+        if (actionBtn) {
+            const card = actionBtn.closest('[data-chapter-id]');
+            if (!card) return;
+            const chId = card.dataset.chapterId;
+            const action = actionBtn.dataset.action;
+            if (action === 'edit') editChapter(chId);
+            else if (action === 'save') saveChapter(chId);
+            else if (action === 'cancel-edit') cancelEditChapter(chId);
+            else if (action === 'merge') mergeChapter(chId);
+            else if (action === 'split') splitChapter(chId);
+            else if (action === 'toggle-edit') {
+                const ch = mdReviewState.chapters.find(c => c.id === chId);
+                if (ch && ch.isEditing) saveChapter(chId);
+                else editChapter(chId);
+            }
+            return;
+        }
+        // Markdown toolbar button
+        const tbBtn = e.target.closest('.md-toolbar-btn');
+        if (tbBtn) {
+            const card = tbBtn.closest('[data-chapter-id]');
+            if (!card) return;
+            insertMdSyntax(card.dataset.chapterId, tbBtn.dataset.syntax);
+        }
+    });
+
+    // Chapter title input change
+    list.addEventListener('change', function (e) {
+        if (e.target.classList.contains('mdreview-chapter-title')) {
+            const card = e.target.closest('[data-chapter-id]');
+            if (!card) return;
+            const ch = mdReviewState.chapters.find(c => c.id === card.dataset.chapterId);
+            if (ch) {
+                ch.title = e.target.value;
+                markDirty();
+            }
+        }
+    });
+
+    // Load docs when tab is shown
     document.querySelector('[data-tab="mdreview"]')?.addEventListener('click', loadMdReviewDocs);
+
+    // Keyboard: Ctrl+S saves
+    document.addEventListener('keydown', e => {
+        const tab = document.getElementById('tab-mdreview');
+        if (!tab || !tab.classList.contains('active')) return;
+        if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+            e.preventDefault();
+            saveReviewState();
+        }
+    });
+
+    // Click-to-zoom on the page image
+    const img = document.getElementById('mdreview-page-image');
+    img.addEventListener('click', function () {
+        if (spaceHeld) return;
+        this.classList.toggle('zoomed');
+    });
+
+    // Spacebar + drag to pan when zoomed
+    let spaceHeld = false;
+    let isDragging = false;
+    let dragStart = { x: 0, y: 0, scrollLeft: 0, scrollTop: 0 };
+    const wrapper = document.getElementById('mdreview-image-wrapper');
+
+    document.addEventListener('keydown', e => {
+        if (e.code === 'Space' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
+            const tab = document.getElementById('tab-mdreview');
+            if (!tab || !tab.classList.contains('active')) return;
+            e.preventDefault();
+            spaceHeld = true;
+            wrapper.style.cursor = 'grab';
+            img.style.cursor = 'grab';
+        }
+    });
+    document.addEventListener('keyup', e => {
+        if (e.code === 'Space') {
+            spaceHeld = false;
+            isDragging = false;
+            wrapper.style.cursor = '';
+            img.style.cursor = img.classList.contains('zoomed') ? 'zoom-out' : 'zoom-in';
+        }
+    });
+
+    wrapper.addEventListener('mousedown', e => {
+        if (e.button !== 0) return;
+        if (spaceHeld || img.classList.contains('zoomed')) {
+            isDragging = true;
+            dragStart = {
+                x: e.clientX,
+                y: e.clientY,
+                scrollLeft: wrapper.scrollLeft,
+                scrollTop: wrapper.scrollTop,
+            };
+            wrapper.style.cursor = 'grabbing';
+            img.style.cursor = 'grabbing';
+            wrapper.style.userSelect = 'none';
+        }
+    });
+    document.addEventListener('mousemove', e => {
+        if (!isDragging) return;
+        e.preventDefault();
+        cancelAnimationFrame(wrapper._scrollRaf);
+        wrapper._scrollRaf = requestAnimationFrame(() => {
+            wrapper.scrollLeft = dragStart.scrollLeft - (e.clientX - dragStart.x);
+            wrapper.scrollTop = dragStart.scrollTop - (e.clientY - dragStart.y);
+        });
+    });
+    document.addEventListener('mouseup', () => {
+        if (!isDragging) return;
+        isDragging = false;
+        wrapper.style.userSelect = '';
+        if (spaceHeld) {
+            wrapper.style.cursor = 'grab';
+            img.style.cursor = 'grab';
+        } else {
+            wrapper.style.cursor = '';
+            img.style.cursor = img.classList.contains('zoomed') ? 'zoom-out' : 'zoom-in';
+        }
+    });
 }
 
 async function loadMdReviewDocs() {
@@ -1378,12 +1503,10 @@ async function loadMdReviewDocs() {
         sel.innerHTML = '<option value="">请选择待审核规范...</option>';
         for (const doc of data.documents || []) {
             if (doc.status === 'done') {
-                sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+                sel.innerHTML += `<option value="${doc.id}" ${doc.id === mdReviewState.docId ? 'selected' : ''}>${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
             }
         }
-        if (mdReviewState.docId) {
-            updateMdReviewStatus(mdReviewState.docId);
-        }
+        if (mdReviewState.docId) updateMdReviewStatus(mdReviewState.docId);
     } catch (e) {
         console.error('loadMdReviewDocs:', e);
     }
@@ -1392,19 +1515,156 @@ async function loadMdReviewDocs() {
 async function updateMdReviewStatus(docId) {
     try {
         const doc = await API.get(`/api/documents/${docId}`);
-        const statusEl = document.getElementById('mdreview-status');
-        const statusMap = { pending: '待审核', reviewed: '已审核(待结构化)', done: '已完成' };
-        statusEl.textContent = `状态: ${statusMap[doc.md_status] || doc.md_status || '未知'}`;
-    } catch (e) { /* ignore */ }
+        const el = document.getElementById('mdreview-status');
+        const m = { pending: '待审核', reviewed: '已审核(待结构化)', done: '已完成' };
+        el.textContent = `状态: ${m[doc.md_status] || doc.md_status || '-'}`;
+    } catch { /* ignore */ }
 }
+
+// ── Parse content_md into pages ──
+
+function parseContentMdPages(contentMd) {
+    const pageRegex = /<!-- page=(\d+) -->/g;
+    const pages = [];
+    let match = pageRegex.exec(contentMd);
+    if (!match) return [{ entityPage: 1, content: contentMd.trim() }];
+
+    let prevMatch = match;
+    let nextMatch;
+    while ((nextMatch = pageRegex.exec(contentMd)) !== null) {
+        const raw = contentMd.substring(prevMatch.index + prevMatch[0].length, nextMatch.index).trim();
+        const clean = raw.replace(/\n*---\s*$/, '');
+        pages.push({ entityPage: parseInt(prevMatch[1]), content: clean });
+        prevMatch = nextMatch;
+    }
+    // Last page
+    const last = contentMd.substring(prevMatch.index + prevMatch[0].length).trim();
+    pages.push({ entityPage: parseInt(prevMatch[1]), content: last });
+    return pages;
+}
+
+// ── Split pages into chapters ──
+
+function splitIntoChapters(pages) {
+    // Heading patterns: # to #### N xxx, N.M xxx, 附录X, 第X章
+    const headingRe = /^#{1,4}\s+(第?[\d一二三四五六七八九十百]+[章节篇\s]|[\d]+(?:\.[\d]+)*\s+\S|附录\s*[\d一二三四五六七八九十ABCDEFG])/m;
+
+    const chapters = [];
+    let current = null;
+
+    for (const page of pages) {
+        const content = page.content;
+
+        // Find ALL heading positions in this page
+        const matches = [];
+        const globalRe = new RegExp(headingRe.source, 'gm');
+        let m;
+        while ((m = globalRe.exec(content)) !== null) {
+            matches.push(m.index);
+        }
+
+        if (matches.length === 0) {
+            // No heading on this page — append to previous chapter or create fallback
+            if (current) {
+                if (current.content) current.content += '\n\n';
+                current.content += content;
+                if (!current.entityPages.includes(page.entityPage)) {
+                    current.entityPages.push(page.entityPage);
+                }
+            } else {
+                current = {
+                    id: 'ch-0',
+                    title: `第 ${page.entityPage} 页起`,
+                    content: content,
+                    originalContent: '',
+                    entityPages: [page.entityPage],
+                    isEditing: false,
+                    isCollapsed: false,
+                    deleted: false,
+                };
+            }
+        } else {
+            let lastEnd = 0;
+            for (let hi = 0; hi < matches.length; hi++) {
+                const start = matches[hi];
+                const end = hi + 1 < matches.length ? matches[hi + 1] : content.length;
+                const headingContent = content.substring(start, end).trim();
+
+                // Content before this heading goes to the PREVIOUS chapter
+                if (lastEnd < start) {
+                    const before = content.substring(lastEnd, start).trim();
+                    if (before) {
+                        if (current) {
+                            if (current.content) current.content += '\n\n';
+                            current.content += before;
+                            if (!current.entityPages.includes(page.entityPage)) {
+                                current.entityPages.push(page.entityPage);
+                            }
+                        } else {
+                            // Content before first heading (cover, TOC) → leading chapter
+                            current = {
+                                id: 'ch-' + chapters.length,
+                                title: '前言/封面',
+                                content: before,
+                                originalContent: '',
+                                entityPages: [page.entityPage],
+                                isEditing: false,
+                                isCollapsed: false,
+                                deleted: false,
+                            };
+                        }
+                    }
+                }
+
+                // Flush previous chapter
+                if (current) chapters.push(current);
+
+                const titleLine = headingContent.split('\n')[0];
+                current = {
+                    id: 'ch-' + chapters.length,
+                    title: titleLine.replace(/^#{1,4}\s+/, ''),
+                    content: headingContent,
+                    originalContent: '',
+                    entityPages: [page.entityPage],
+                    isEditing: false,
+                    isCollapsed: false,
+                    deleted: false,
+                };
+
+                lastEnd = end;
+            }
+        }
+    }
+
+    if (current) chapters.push(current);
+
+    // Fallback title if no heading found at all
+    if (chapters.length === 1 && !chapters[0].content.match(headingRe)) {
+        chapters[0].title = '全文';
+    }
+
+    // Finalize
+    for (let i = 0; i < chapters.length; i++) {
+        chapters[i].id = 'ch-' + i;
+        chapters[i].content = chapters[i].content.replace(/^---\s*$/gm, '').trim();
+        chapters[i].originalContent = chapters[i].content;
+    }
+    return chapters;
+}
+
+// ── Open document ──
 
 async function openMdReviewDocument(docId) {
     mdReviewState.docId = docId;
-    mdReviewState.currentPage = 1;
-    mdReviewState.mdContent = {};
+    mdReviewState.currentPage = null;
+    mdReviewState.chapters = [];
+    mdReviewState.pages = [];
+    mdReviewState.isDirty = false;
+    updateUnsavedHint();
 
     try {
         const doc = await API.get(`/api/documents/${docId}`);
+        mdReviewState.docPageCount = doc.page_count || 0;
         const contentMd = doc.content_md || '';
         if (!contentMd) {
             showToast('该文档没有 Markdown 内容', 'error');
@@ -1412,123 +1672,420 @@ async function openMdReviewDocument(docId) {
             return;
         }
 
-        // Parse pages from markdown using <!-- page=N --> markers
-        const pageRegex = /<!-- page=(\d+) -->/g;
-        const pages = [];
-        let lastIndex = 0;
-        let lastPageNum = 1;
-        let match;
-
-        while ((match = pageRegex.exec(contentMd)) !== null) {
-            if (lastIndex < match.index) {
-                pages.push({ page: lastPageNum, content: contentMd.substring(lastIndex, match.index).trim() });
-            }
-            lastPageNum = parseInt(match[1]);
-            lastIndex = match.index;
-        }
-        if (lastIndex < contentMd.length) {
-            pages.push({ page: lastPageNum, content: contentMd.substring(lastIndex).trim() });
-        }
-
-        if (pages.length === 0) {
-            pages.push({ page: 1, content: contentMd.trim() });
-        }
-
+        // Parse pages
+        const pages = parseContentMdPages(contentMd);
         mdReviewState.pages = pages;
-        mdReviewState.totalPages = pages.length;
-        document.getElementById('mdreview-main').style.display = 'flex';
-        loadMdReviewPage(1);
-        updateMdReviewStatus(docId);
+
+        // Try to restore saved state
+        let restored = false;
+        try {
+            const stateResp = await API.get(`/api/documents/${docId}/review-state`);
+            if (stateResp.review_state && stateResp.review_state.chapters) {
+                const saved = stateResp.review_state;
+                // Validate: version must match (invalidate old chapter splits)
+                if (saved.pageCount === pages.length && saved._v === 2) {
+                    // Clean any stale --- from saved content
+                    for (const ch of saved.chapters) {
+                        if (ch.content) ch.content = ch.content.replace(/^---\s*$/gm, '').trim();
+                    }
+                    mdReviewState.chapters = saved.chapters;
+                    mdReviewState.currentPage = saved.currentPage || 1;
+                    document.getElementById('mdreview-main').style.display = 'flex';
+                    renderChapterList();
+                    jumpToPage(mdReviewState.currentPage);
+                    updateMdReviewStatus(docId);
+                    showToast('已恢复上次审核进度', 'info');
+                    restored = true;
+                }
+            }
+        } catch { /* no saved state — fresh start */ }
+
+        if (!restored) {
+            // Fresh split — start from page 1 of the PDF
+            const chapters = splitIntoChapters(pages);
+            mdReviewState.chapters = chapters;
+            mdReviewState.currentPage = 1;
+            document.getElementById('mdreview-main').style.display = 'flex';
+            renderChapterList();
+            jumpToPage(1);
+            updateMdReviewStatus(docId);
+        }
     } catch (e) {
         console.error('openMdReviewDocument:', e);
         showToast('加载失败: ' + (e.message || '未知错误'), 'error');
     }
 }
 
-function loadMdReviewPage(pageNum) {
-    const page = mdReviewState.pages.find(p => p.page === pageNum);
-    if (!page) return;
+// ── Render chapter list ──
 
-    mdReviewState.currentPage = pageNum;
+function renderChapterList() {
+    const container = document.getElementById('mdreview-chapter-list');
+    document.getElementById('mdreview-chapter-count').textContent =
+        `共 ${mdReviewState.chapters.length} 个章节`;
+
+    if (mdReviewState.chapters.length === 0) {
+        container.innerHTML = '<div class="mdreview-chapter-empty">暂无章节，请检查文档内容</div>';
+        return;
+    }
+
+    let html = '';
+    for (let i = 0; i < mdReviewState.chapters.length; i++) {
+        html += renderChapterCard(mdReviewState.chapters[i], i);
+    }
+    container.innerHTML = html;
+    syncChapterHighlight();
+}
+
+function renderChapterCard(ch, index) {
+    const pageRange = ch.entityPages.length > 0
+        ? `p.${ch.entityPages[0]}${ch.entityPages.length > 1 ? '-' + ch.entityPages[ch.entityPages.length - 1] : ''}`
+        : '';
+
+    const isEditing = ch.isEditing;
+    const previewHtml = renderMarkdown(ch.content, mdReviewState.docId);
+
+    const canMerge = index < mdReviewState.chapters.length - 1;
+    const canSplit = ch.content.length > 0;
+
+    return `
+    <div class="mdreview-chapter-card ${ch.deleted ? 'deleted' : ''}" data-chapter-id="${ch.id}" data-chapter-index="${index}">
+        <div class="mdreview-chapter-header" data-action="toggle-edit">
+            <span class="mdreview-chapter-icon">${ch.deleted ? '🗑️' : '📖'}</span>
+            <input class="mdreview-chapter-title" value="${escapeHtml(ch.title)}" placeholder="章节标题" ${ch.deleted ? 'disabled' : ''}>
+            <span class="mdreview-chapter-pages">${pageRange}</span>
+            <div class="mdreview-chapter-actions">
+                ${canMerge && !ch.deleted ? `<button data-action="merge" class="btn-merge" title="合并到下一章节">合并</button>` : ''}
+                ${canSplit && !ch.deleted && isEditing ? `<button data-action="split" class="btn-split" title="在光标处拆分">拆分</button>` : ''}
+                ${ch.deleted ? `<button data-action="restore" style="color:var(--success)">恢复</button>` : ''}
+            </div>
+        </div>
+        <div class="mdreview-chapter-body ${ch.isCollapsed ? 'collapsed' : ''}">
+            ${ch.deleted ? `<div class="mdreview-deleted-notice">本章节已标记为删除，最终提交时将跳过</div>` : ''}
+            ${!ch.deleted ? `
+            <div class="mdreview-chapter-preview" id="mdreview-ch-preview-${ch.id}" style="${isEditing ? 'display:none' : ''}">
+                ${previewHtml}
+            </div>
+            <div class="mdreview-chapter-editor-wrapper" id="mdreview-ch-editor-wrapper-${ch.id}" style="${isEditing ? '' : 'display:none'}">
+                <div class="mdreview-md-toolbar">
+                    <button class="md-toolbar-btn" data-syntax="bold" title="加粗"><b>B</b></button>
+                    <button class="md-toolbar-btn" data-syntax="italic" title="斜体"><i>I</i></button>
+                    <span class="md-toolbar-sep"></span>
+                    <button class="md-toolbar-btn" data-syntax="h2" title="二级标题">H2</button>
+                    <button class="md-toolbar-btn" data-syntax="h3" title="三级标题">H3</button>
+                    <span class="md-toolbar-sep"></span>
+                    <button class="md-toolbar-btn" data-syntax="ol" title="有序列表">1.</button>
+                    <button class="md-toolbar-btn" data-syntax="ul" title="无序列表">-</button>
+                    <span class="md-toolbar-sep"></span>
+                    <button class="md-toolbar-btn" data-syntax="table" title="插入表格">表格</button>
+                    <button class="md-toolbar-btn" data-syntax="page" title="插入页码标记">页码</button>
+                    <span style="flex:1"></span>
+                    <span style="font-size:11px;color:var(--text-muted)">Markdown</span>
+                </div>
+                <textarea class="mdreview-chapter-editor" id="mdreview-chapter-editor-${ch.id}">${escapeHtml(ch.content)}</textarea>
+                <div class="mdreview-chapter-footer">
+                    <button data-action="cancel-edit" class="btn">取消</button>
+                    <button data-action="save" class="btn btn-primary btn-sm">保存</button>
+                </div>
+            </div>
+            ` : ''}
+        </div>
+    </div>`;
+}
+
+// ── Edit / Save / Cancel chapter ──
+
+function editChapter(chId) {
+    const ch = mdReviewState.chapters.find(c => c.id === chId);
+    if (!ch || ch.deleted) return;
+
+    // Close any other open editors
+    mdReviewState.chapters.forEach(c => {
+        if (c.id !== chId && c.isEditing) c.isEditing = false;
+    });
+
+    ch.isEditing = true;
+    renderChapterList();
+    // Focus the textarea
+    const ta = document.getElementById(`mdreview-chapter-editor-${chId}`);
+    if (ta) setTimeout(() => ta.focus(), 50);
+}
+
+function saveChapter(chId) {
+    const ch = mdReviewState.chapters.find(c => c.id === chId);
+    if (!ch) return;
+
+    const ta = document.getElementById(`mdreview-chapter-editor-${chId}`);
+    if (ta) {
+        ch.content = ta.value;
+    }
+    ch.isEditing = false;
+    markDirty();
+    renderChapterList();
+    showToast(`章节「${ch.title}」已保存`, 'success');
+}
+
+function cancelEditChapter(chId) {
+    const ch = mdReviewState.chapters.find(c => c.id === chId);
+    if (!ch) return;
+
+    // Revert content
+    const ta = document.getElementById(`mdreview-chapter-editor-${chId}`);
+    if (ta && ta.value !== ch.originalContent) {
+        if (!confirm('放弃对此章节的修改？')) return;
+        ta.value = ch.originalContent;
+        ch.content = ch.originalContent;
+    }
+    ch.isEditing = false;
+    renderChapterList();
+}
+
+// ── Merge / Split ──
+
+function mergeChapter(chId) {
+    const idx = mdReviewState.chapters.findIndex(c => c.id === chId);
+    if (idx < 0 || idx >= mdReviewState.chapters.length - 1) return;
+
+    const current = mdReviewState.chapters[idx];
+    const next = mdReviewState.chapters[idx + 1];
+
+    current.content += '\n\n' + next.content;
+    current.entityPages = [...new Set([...current.entityPages, ...next.entityPages])];
+
+    mdReviewState.chapters.splice(idx + 1, 1);
+
+    // Re-index IDs
+    for (let i = 0; i < mdReviewState.chapters.length; i++) {
+        mdReviewState.chapters[i].id = 'ch-' + i;
+    }
+
+    markDirty();
+    renderChapterList();
+    showToast(`已合并到「${current.title}」`, 'success');
+}
+
+function splitChapter(chId) {
+    const idx = mdReviewState.chapters.findIndex(c => c.id === chId);
+    if (idx < 0) return;
+
+    const ch = mdReviewState.chapters[idx];
+    const ta = document.getElementById(`mdreview-chapter-editor-${chId}`);
+    if (!ta) return;
+
+    const cursorPos = ta.selectionStart;
+    const text = ta.value;
+    if (cursorPos <= 0 || cursorPos >= text.length) {
+        showToast('请在需要拆分的位置放置光标', 'info');
+        return;
+    }
+
+    const before = text.substring(0, cursorPos).trim();
+    const after = text.substring(cursorPos).trim();
+    if (!before || !after) {
+        showToast('拆分后两个章节都不能为空', 'info');
+        return;
+    }
+
+    // Try to extract title from the second half
+    const headingRe = /^##\s+(.+)/m;
+    const afterMatch = after.match(headingRe);
+    const afterTitle = afterMatch ? afterMatch[1].trim() : '（未命名章节）';
+
+    ch.content = before;
+    ch.isEditing = false;
+
+    const newCh = {
+        id: 'ch-' + (idx + 1),
+        title: afterTitle,
+        content: after,
+        originalContent: after,
+        entityPages: [...ch.entityPages],
+        isEditing: false,
+        isCollapsed: false,
+        deleted: false,
+    };
+
+    mdReviewState.chapters.splice(idx + 1, 0, newCh);
+
+    // Re-index IDs
+    for (let i = 0; i < mdReviewState.chapters.length; i++) {
+        mdReviewState.chapters[i].id = 'ch-' + i;
+    }
+
+    markDirty();
+    renderChapterList();
+    showToast('章节已拆分', 'success');
+}
+
+// ── Insert markdown syntax at cursor ──
+
+function insertMdSyntax(chId, syntax) {
+    const ta = document.getElementById(`mdreview-chapter-editor-${chId}`);
+    if (!ta) return;
+
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const text = ta.value;
+    const sel = text.substring(start, end);
+
+    let insert = '';
+    let offset = 0;
+    switch (syntax) {
+        case 'bold':
+            insert = `**${sel || '粗体'}**`;
+            offset = sel ? 0 : -2;
+            break;
+        case 'italic':
+            insert = `*${sel || '斜体'}*`;
+            offset = sel ? 0 : -1;
+            break;
+        case 'h2':
+            insert = `\n## ${sel || '标题'}\n`;
+            offset = 0;
+            break;
+        case 'h3':
+            insert = `\n### ${sel || '子标题'}\n`;
+            offset = 0;
+            break;
+        case 'ol':
+            insert = `\n1. ${sel || '项目'}`;
+            offset = 0;
+            break;
+        case 'ul':
+            insert = `\n- ${sel || '项目'}`;
+            offset = 0;
+            break;
+        case 'table':
+            insert = '\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n|  |  |  |\n';
+            offset = 0;
+            break;
+        case 'page':
+            insert = `\n<!-- page= -->\n`;
+            offset = 0;
+            break;
+        default:
+            return;
+    }
+
+    ta.focus();
+    document.execCommand('insertText', false, insert);
+    // execCommand is deprecated but works for this purpose
+    // Alternative manual approach:
+    // ta.value = text.substring(0, start) + insert + text.substring(end);
+    // const newPos = start + insert.length + offset;
+    // ta.setSelectionRange(newPos, newPos);
+
+    markDirty();
+}
+
+// ── Page navigation ──
+
+function jumpToPage(entityPage) {
+    if (!entityPage) return;
+    mdReviewState.currentPage = entityPage;
 
     const img = document.getElementById('mdreview-page-image');
-    img.src = `/api/documents/${mdReviewState.docId}/page/${pageNum}?t=${Date.now()}`;
+    img.src = `/api/documents/${mdReviewState.docId}/page/${entityPage}?t=${Date.now()}`;
 
-    const content = mdReviewState.mdContent[pageNum] !== undefined
-        ? mdReviewState.mdContent[pageNum] : page.content;
-
-    const preview = document.getElementById('mdreview-preview');
-    if (typeof renderMarkdown === 'function') {
-        preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
-    } else {
-        preview.textContent = content;
-    }
-
-    const editor = document.getElementById('mdreview-editor');
-    editor.value = content;
-
-    preview.style.display = 'block';
-    editor.style.display = 'none';
-    document.getElementById('mdreview-edit-toggle').textContent = '编辑 Markdown';
-
+    const totalPages = mdReviewState.docPageCount || mdReviewState.pages.length || 0;
     document.getElementById('mdreview-page-info').textContent =
-        `第 ${pageNum} / ${mdReviewState.totalPages} 页`;
-    document.getElementById('mdreview-page-prev').disabled = pageNum <= 1;
-    document.getElementById('mdreview-page-next').disabled = pageNum >= mdReviewState.totalPages;
+        `第 ${entityPage} / ${totalPages} 页`;
+    document.getElementById('mdreview-page-prev').disabled = entityPage <= 1;
+    document.getElementById('mdreview-page-next').disabled = entityPage >= totalPages;
+
+    syncChapterHighlight(true);
 }
 
-function toggleMdReviewEditor() {
-    const preview = document.getElementById('mdreview-preview');
-    const editor = document.getElementById('mdreview-editor');
-    const btn = document.getElementById('mdreview-edit-toggle');
+function mdReviewPageNav(dir) {
+    const totalPages = mdReviewState.docPageCount || mdReviewState.pages.length || 0;
+    if (totalPages <= 0) return;
 
-    if (editor.style.display === 'none') {
-        preview.style.display = 'none';
-        editor.style.display = 'block';
-        btn.textContent = '预览';
-    } else {
-        const content = editor.value;
-        if (typeof renderMarkdown === 'function') {
-            preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
-        } else {
-            preview.textContent = content;
+    const curPage = mdReviewState.currentPage || 1;
+    const newPage = curPage + dir;
+    if (newPage >= 1 && newPage <= totalPages) {
+        jumpToPage(newPage);
+    }
+}
+
+function syncChapterHighlight(shouldScroll = false) {
+    const currentPage = mdReviewState.currentPage;
+    const cards = document.querySelectorAll('.mdreview-chapter-card');
+    cards.forEach(c => c.classList.remove('is-active'));
+
+    if (!currentPage) return;
+    for (let i = 0; i < mdReviewState.chapters.length; i++) {
+        if (mdReviewState.chapters[i].entityPages.includes(currentPage)) {
+            cards[i]?.classList.add('is-active');
+            if (shouldScroll) {
+                cards[i]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+            break;
         }
-        preview.style.display = 'block';
-        editor.style.display = 'none';
-        btn.textContent = '编辑 Markdown';
     }
 }
 
-function saveMdReviewPage() {
-    const pageNum = mdReviewState.currentPage;
-    const editor = document.getElementById('mdreview-editor');
-    const content = editor.value;
+// ── Save / Restore review state ──
 
-    mdReviewState.mdContent[pageNum] = content;
-
-    const preview = document.getElementById('mdreview-preview');
-    if (typeof renderMarkdown === 'function') {
-        preview.innerHTML = renderMarkdown(content, mdReviewState.docId);
-    } else {
-        preview.textContent = content;
-    }
-    preview.style.display = 'block';
-    document.getElementById('mdreview-editor').style.display = 'none';
-    document.getElementById('mdreview-edit-toggle').textContent = '编辑 Markdown';
-
-    showToast('本页已保存（本地）', 'success');
+function markDirty() {
+    mdReviewState.isDirty = true;
+    updateUnsavedHint();
 }
+
+function updateUnsavedHint() {
+    const hint = document.getElementById('mdreview-unsaved-hint');
+    if (hint) hint.style.display = mdReviewState.isDirty ? 'inline' : 'none';
+}
+
+async function saveReviewState() {
+    if (!mdReviewState.docId) return;
+
+    // Collect state
+    const state = {
+        chapters: mdReviewState.chapters.map(ch => ({
+            id: ch.id,
+            title: ch.title,
+            content: ch.content,
+            entityPages: ch.entityPages,
+            isCollapsed: ch.isCollapsed,
+            deleted: ch.deleted,
+        })),
+        currentPage: mdReviewState.currentPage,
+        pageCount: mdReviewState.pages.length,
+        _v: 2,
+        lastSavedAt: new Date().toISOString(),
+    };
+
+    try {
+        await API.put(`/api/documents/${mdReviewState.docId}/review-state`, {
+            review_state: JSON.stringify(state),
+        });
+        mdReviewState.isDirty = false;
+        updateUnsavedHint();
+        showToast('审核进度已保存', 'success');
+    } catch (e) {
+        showToast('保存失败: ' + (e.message || '未知错误'), 'error');
+    }
+}
+
+// ── Complete review ──
 
 async function completeMdReview() {
     if (!confirm('确认 Markdown 审核完成？这将触发 DeepSeek 结构化处理，将 Markdown 解析为条款。')) return;
 
-    let pages = mdReviewState.pages;
+    if (mdReviewState.isDirty) {
+        const ans = confirm('有未保存的修改，是否先保存进度？\n选择"确定"保存后继续，"取消"则直接提交当前内容。');
+        if (ans) await saveReviewState();
+    }
+
+    // Close any open editors
+    mdReviewState.chapters.forEach(c => { c.isEditing = false; });
+
+    // Reassemble chapters into content_md
     let fullMd = '';
-    for (const p of pages) {
-        const content = mdReviewState.mdContent[p.page] !== undefined
-            ? mdReviewState.mdContent[p.page] : p.content;
+    for (const ch of mdReviewState.chapters) {
+        if (ch.deleted) continue;
+        const firstPage = ch.entityPages[0] || 1;
         if (fullMd) fullMd += '\n\n---\n\n';
-        fullMd += `<!-- page=${p.page} -->\n\n${content}`;
+        fullMd += `<!-- page=${firstPage} -->\n\n${ch.content}`;
     }
 
     try {
@@ -1538,12 +2095,5 @@ async function completeMdReview() {
         updateMdReviewStatus(mdReviewState.docId);
     } catch (e) {
         showToast('操作失败: ' + (e.message || '未知错误'), 'error');
-    }
-}
-
-function mdReviewNav(direction) {
-    const newPage = mdReviewState.currentPage + direction;
-    if (newPage >= 1 && newPage <= mdReviewState.totalPages) {
-        loadMdReviewPage(newPage);
     }
 }

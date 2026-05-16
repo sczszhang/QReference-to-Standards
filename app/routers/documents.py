@@ -4,8 +4,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
-import sys
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import Response
@@ -53,99 +51,9 @@ def _doc_from_row(row):
     )
 
 
-_PADDLE_BATCH_SIZE = 5  # pages per subprocess instance before GPU memory release
-
-
-def _ocr_with_paddle(doc_id: int, total_pages: int, page_img_dir: Path) -> str:
-    """Run PaddleOCR via subprocess in batches.
-
-    Each batch spawns a fresh subprocess so GPU memory is released between
-    batches, avoiding OOM on 6 GB cards due to PyTorch memory fragmentation.
-    """
-    paddle_script = Path(__file__).resolve().parent.parent / "services" / "paddle_worker.py"
-    if not paddle_script.exists():
-        logger.warning("文档 %d: paddle_worker.py 不存在, 返回空内容", doc_id)
-        return ""
-
-    all_page_mds: dict[int, str] = {}
-    batch_size = _PADDLE_BATCH_SIZE
-
-    for batch_start in range(1, total_pages + 1, batch_size):
-        batch_end = min(batch_start + batch_size - 1, total_pages)
-        logger.info("文档 %d: PaddleOCR 批次 %d-%d / %d",
-                     doc_id, batch_start, batch_end, total_pages)
-
-        proc = subprocess.Popen(
-            [sys.executable, str(paddle_script), "--gpu-memory-fraction", "0.85"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-
-        try:
-            # Wait for READY signal
-            ready_line = proc.stdout.readline().strip()
-            if ready_line != "READY":
-                stderr_data = proc.stderr.read() if proc.stderr else ""
-                logger.error("Paddle worker not ready: %s (got: %r)",
-                             stderr_data[:300], ready_line)
-                for p in range(batch_start, batch_end + 1):
-                    all_page_mds[p] = ""
-                proc.kill()
-                continue
-
-            for page_num in range(batch_start, batch_end + 1):
-                page_path = str(page_img_dir / f"{page_num}.jpg")
-                if not os.path.exists(page_path):
-                    logger.warning("文档 %d: 第 %d 页图片不存在 %s", doc_id, page_num, page_path)
-                    all_page_mds[page_num] = ""
-                    continue
-
-                proc.stdin.write(json.dumps({"page_path": page_path}, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-
-                line = proc.stdout.readline()
-                if not line:
-                    logger.warning("文档 %d: 第 %d 页无响应", doc_id, page_num)
-                    all_page_mds[page_num] = ""
-                    continue
-
-                result = json.loads(line)
-                if result.get("error"):
-                    logger.warning("文档 %d: 第 %d 页错误: %s", doc_id, page_num, result["error"])
-                    all_page_mds[page_num] = ""
-                else:
-                    all_page_mds[page_num] = result.get("page_markdown", "") or ""
-
-                _set_status(doc_id, "processing",
-                           pages_total=total_pages, pages_processed=page_num)
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            proc.wait(timeout=120)
-
-        logger.info("文档 %d: 批次 %d-%d 完成, 子进程退出 → GPU 显存已释放",
-                     doc_id, batch_start, batch_end)
-
-    # Assemble final markdown with page markers.
-    # Marker <!-- page=N --> follows page N content, so the front-end parser
-    # correctly assigns entityPage=N to the content before it.
-    sorted_pages = sorted(all_page_mds.items())  # (page_num, md) tuples
-    result = ""
-    for i, (page_num, md) in enumerate(sorted_pages):
-        if i > 0:
-            result += f"\n\n<!-- page={i} -->\n\n"
-        result += md or f"*[第 {page_num} 页 OCR 未识别到文本]*"
-    return result
-
 
 def process_document(doc_id: int, file_path: str):
-    """Phase 1: PDF → PaddleOCR → Markdown → save content_md.
+    """Phase 1: PDF → GLM-OCR → Markdown → save content_md.
     Clause structuring (Phase 2) happens when admin triggers POST /{doc_id}/structure."""
     _set_status(doc_id, "processing")
 
@@ -190,16 +98,12 @@ def process_document(doc_id: int, file_path: str):
     logger.info("文档 %d: %d 页 — 页面预览图已渲染", doc_id, total_pages)
     _set_status(doc_id, "processing", pages_total=total_pages)
 
-    # GLM-OCR as default, fallback to PaddleOCR
+    ## GLM-OCR — 首次调用自动下载模型，失败则向上传播
     logger.info("文档 %d: 使用 GLM-OCR …", doc_id)
-    try:
-        from app.services.glm_ocr_service import convert_images_to_markdown
-        page_paths = [str(page_img_dir / f"{i+1}.jpg") for i in range(total_pages)]
-        content_md = convert_images_to_markdown(page_paths)
-        logger.info("文档 %d: GLM-OCR 完成, %d 字", doc_id, len(content_md))
-    except Exception:
-        logger.exception("GLM-OCR 失败, 回退到 PaddleOCR")
-        content_md = _ocr_with_paddle(doc_id, total_pages, page_img_dir)
+    from app.services.glm_ocr_service import convert_images_to_markdown
+    page_paths = [str(page_img_dir / f"{i+1}.jpg") for i in range(total_pages)]
+    content_md = convert_images_to_markdown(page_paths)
+    logger.info("文档 %d: GLM-OCR 完成, %d 字", doc_id, len(content_md))
 
     # Build page_map (1-based index — entity page numbers no longer captured)
     page_map = {str(i): i for i in range(1, total_pages + 1)}
