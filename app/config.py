@@ -1,7 +1,10 @@
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 DATA_DIR = BASE_DIR / "data"
 
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -56,12 +59,6 @@ MIN_SCORE = 0.25
 # More candidates give the keyword scorer better material to work with.
 VECTOR_TOP_K_MULTIPLIER = 3
 
-# Typesense config
-TYPESENSE_HOST = os.getenv("TYPESENSE_HOST", "localhost")
-TYPESENSE_PORT = int(os.getenv("TYPESENSE_PORT", "8108"))
-TYPESENSE_PROTOCOL = os.getenv("TYPESENSE_PROTOCOL", "http")
-TYPESENSE_API_KEY = os.getenv("TYPESENSE_API_KEY", "xyz")
-TYPESENSE_COLLECTION = os.getenv("TYPESENSE_COLLECTION", "clauses")
 
 # OCR config
 OCR_LANG = "ch"
@@ -81,6 +78,23 @@ GLM_OCR_PORT = int(os.getenv("GLM_OCR_PORT", "8080"))
 
 # Term library path (for OCR correction)
 TERM_LIBRARY_PATH = DATA_DIR / "term_library" / "term_library.json"
+
+# QMD config
+QMD_INDEX_PATH = DATA_DIR / "search.index"
+QMD_MODEL_EMBED = os.getenv("QMD_MODEL_EMBED", "Qwen3-Embedding-0.6B")
+QMD_MODEL_RERANK = os.getenv("QMD_MODEL_RERANK", "Qwen3-Reranker-0.6B")
+
+# OCR pipeline config
+OCR_MAX_RETRIES = int(os.getenv("OCR_MAX_RETRIES", "3"))
+OCR_RETRY_DELAY_BASE = float(os.getenv("OCR_RETRY_DELAY_BASE", "2"))
+
+# Review config
+REVIEW_LOCK_TIMEOUT_MINUTES = int(os.getenv("REVIEW_LOCK_TIMEOUT_MINUTES", "15"))
+REVIEW_HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("REVIEW_HEARTBEAT_INTERVAL_SECONDS", "300"))
+
+# Standards archive dir
+STANDARDS_DIR = DATA_DIR / "standards"
+STANDARDS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def validate_config():
