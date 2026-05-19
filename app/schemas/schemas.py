@@ -72,9 +72,24 @@ class SearchResponse(BaseModel):
 
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
-    clause_ids: List[int] = Field(default_factory=list, min_length=1, max_length=50)
+    clause_ids: List[int] = Field(default_factory=list)
     use_rag: bool = False
     doc_id: Optional[int] = None
+    context_chunks: int = Field(default=5, ge=1, le=20)
+
+
+class SourceInfo(BaseModel):
+    doc_code: str
+    clause_number: str = ""
+    content: str = ""
+    score: float = 0.0
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    sources: List[SourceInfo] = []
+    referenced_assets: List[str] = []
 
 
 # ── Document management ──
@@ -92,6 +107,8 @@ class DocumentResponse(BaseModel):
     created_at: str
     content_md: Optional[str] = None
     md_status: Optional[str] = None
+    pages_md: Optional[str] = None        # JSON array of per-page markdown
+    pages_reviewed: int = 0
 
 
 class DocumentListResponse(BaseModel):
@@ -170,3 +187,7 @@ class MdUpdateRequest(BaseModel):
 
 class ReviewStateUpdate(BaseModel):
     review_state: str  # JSON string — 审核进度状态
+
+
+class PagesMdRequest(BaseModel):
+    pages_md: str  # JSON array of per-page markdown strings
