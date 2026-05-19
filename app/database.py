@@ -54,6 +54,8 @@ documents = Table(
     Column("page_count", Integer, server_default=sa_text("0")),
     Column("pages_total", Integer, server_default=sa_text("0")),
     Column("pages_processed", Integer, server_default=sa_text("0")),
+    Column("pages_md", Text),                            # JSON array of per-page markdown
+    Column("pages_reviewed", Integer, server_default=sa_text("0")),
     Column("status", String(50), server_default=sa_text("'pending'")),
     Column("created_at", DateTime, server_default=func.now()),
 )
@@ -111,6 +113,67 @@ feedbacks = Table(
     Column("admin_note", Text),
     Column("created_at", DateTime, server_default=func.now()),
     Column("processed_at", DateTime),
+)
+
+standard_assets = Table(
+    "standard_assets", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
+    Column("asset_type", String(20), nullable=False),  # 'figure', 'table', 'equation'
+    Column("local_id", String(50), nullable=False),
+    Column("caption", String(500)),
+    Column("content", Text),
+    Column("image_path", Text),
+    Column("page_number", Integer),
+    Column("bbox_json", Text),
+    Column("created_at", DateTime, server_default=func.now()),
+)
+
+clause_reviews = Table(
+    "clause_reviews", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), nullable=False, unique=True),
+    Column("reviewer_id", Integer, ForeignKey("users.id", ondelete="SET NULL")),
+    Column("status", String(20), server_default=sa_text("'pending'")),
+    Column("started_at", DateTime),
+    Column("completed_at", DateTime),
+    Column("version", Integer, server_default=sa_text("1")),
+)
+
+review_comments = Table(
+    "review_comments", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), nullable=False),
+    Column("reviewer_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("comment_type", String(20), server_default=sa_text("'general'")),
+    Column("target_text", String(500)),
+    Column("suggestion", Text),
+    Column("resolved", Integer, server_default=sa_text("0")),
+    Column("created_at", DateTime, server_default=func.now()),
+)
+
+review_audit_log = Table(
+    "review_audit_log", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
+    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="SET NULL")),
+    Column("actor_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("action", String(50), nullable=False),
+    Column("old_status", String(20)),
+    Column("new_status", String(20)),
+    Column("note", Text),
+    Column("created_at", DateTime, server_default=func.now()),
+)
+
+ocr_jobs = Table(
+    "ocr_jobs", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
+    Column("stage", String(30), nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("error_message", Text),
+    Column("started_at", DateTime),
+    Column("completed_at", DateTime),
 )
 
 
@@ -241,7 +304,7 @@ def _ensure_columns():
     conn = get_connection()
     try:
         for col_name, col_def in [
-            ("content_md", "TEXT"),
+            ("content_md", "MEDIUMTEXT"),
             ("md_status", "VARCHAR(20) DEFAULT 'pending'"),
         ]:
             if col_name not in doc_cols:
@@ -276,6 +339,47 @@ def _ensure_columns():
     finally:
         conn.close()
 
+    # ── documents: pages_md, pages_reviewed ──
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("pages_md", "MEDIUMTEXT"),
+            ("pages_reviewed", "INTEGER DEFAULT 0"),
+        ]:
+            if col_name not in doc_cols:
+                try:
+                    conn.execute(sa_text(
+                        f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on documents: %s", col_name, e)
+                    conn.rollback()
+    finally:
+        conn.close()
+
     # ── Ensure figures table exists (for databases created before this schema) ──
     if not inspector.has_table("figures"):
         metadata.tables["figures"].create(engine)
+
+    # ── documents: code_normalized, md_path, review_state, indexed_at ──
+    inspector = inspect(engine)
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        for col_name, col_def in [
+            ("code_normalized", "VARCHAR(100)"),
+            ("md_path", "VARCHAR(500)"),
+            ("review_state", "VARCHAR(20) DEFAULT 'pending'"),
+            ("indexed_at", "DATETIME"),
+        ]:
+            if col_name not in doc_cols:
+                try:
+                    conn.execute(sa_text(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}"))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning("Failed to add column %s on documents: %s", col_name, e)
+                    conn.rollback()
+    finally:
+        conn.close()

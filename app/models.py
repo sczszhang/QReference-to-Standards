@@ -70,3 +70,51 @@ class SearchResult:
     document_code: Optional[str]
     score: float
     doc_id: Optional[int] = None
+
+
+@dataclass
+class StandardAsset:
+    id: int
+    doc_id: int
+    asset_type: str  # 'figure' | 'table' | 'equation'
+    local_id: str
+    caption: Optional[str]
+    content: Optional[str]
+    image_path: Optional[str]
+    page_number: Optional[int]
+    bbox_json: Optional[str]
+    created_at: datetime
+
+
+@dataclass
+class ClauseReview:
+    id: int
+    clause_id: int
+    reviewer_id: Optional[int]
+    status: str  # 'pending' | 'passed' | 'rejected' | 'uncertain'
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+    version: int
+
+
+@dataclass
+class ReviewComment:
+    id: int
+    clause_id: int
+    reviewer_id: int
+    comment_type: str
+    target_text: Optional[str]
+    suggestion: Optional[str]
+    resolved: bool
+    created_at: datetime
+
+
+@dataclass
+class OcrJob:
+    id: int
+    doc_id: int
+    stage: str
+    status: str
+    error_message: Optional[str]
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
