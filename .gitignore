@@ -20,6 +20,9 @@ knowledge-base/
 # Logs
 *.log
 
+# Env files
+.env
+
 # Data (generated)
 data/page_images/
 data/uploads/

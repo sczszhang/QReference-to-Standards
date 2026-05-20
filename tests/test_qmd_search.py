@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 import pytest
 from pathlib import Path
 
+qmd = pytest.importorskip("qmd", reason="qmd not installed in current environment")
+
 
 @pytest.fixture
 def indexer(tmp_path):

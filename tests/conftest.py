@@ -29,7 +29,9 @@ def _clear_tables():
     conn = get_connection()
     try:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
-        for tbl in ("feedbacks", "figures", "vss_clauses", "clauses", "documents", "users"):
+        for tbl in ("feedbacks", "figures", "vss_clauses", "review_comments",
+                    "review_audit_log", "clause_reviews", "standard_assets",
+                    "ocr_jobs", "clauses", "documents", "users"):
             conn.execute(text(f"TRUNCATE TABLE {tbl}"))
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
         conn.commit()
@@ -94,15 +96,15 @@ def client() -> Generator:
             mock_st_instance.encode.side_effect = encode_side_effect
             mock_st.return_value = mock_st_instance
 
-                from app.main import app
+            from app.main import app
 
-                from app.database import init_db
-                init_db()
-                _clear_tables()
+            from app.database import init_db
+            init_db()
+            _clear_tables()
 
-                from fastapi.testclient import TestClient
-                with TestClient(app) as c:
-                    yield c
+            from fastapi.testclient import TestClient
+            with TestClient(app) as c:
+                yield c
 
 
 # ── Auth / data helpers ──

@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from app.config import BASE_DIR, validate_config
 from app.database import init_db
-from app.routers import auth, documents, search, ask, users, catalog, feedback
+from app.routers import auth, documents, search, ask, users, catalog, feedback, review
 
 app = FastAPI(title="测绘规范知识库", version="1.0.0")
 
@@ -31,6 +31,7 @@ app.include_router(ask.router)
 app.include_router(users.router)
 app.include_router(catalog.router)
 app.include_router(feedback.router)
+app.include_router(review.router)
 
 
 @app.get("/")

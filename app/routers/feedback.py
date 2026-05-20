@@ -154,37 +154,4 @@ def update_feedback(feedback_id: int, req: FeedbackUpdate, admin: dict = Depends
     if req.corrected_content and req.status == "completed":
         update_clause_vector(feedback.clause_id, req.corrected_content)
 
-        # Typesense sync
-        try:
-            from app.services.typesense_service import upsert_clause
-            from app.services.vector_service import embed_texts as gen_embeddings
-            conn2 = get_connection()
-            try:
-                row = conn2.execute(
-                    text("""SELECT c.id, c.doc_id, c.clause_number, c.title AS clause_title,
-                                   c.content, c.page_number,
-                                   d.title AS standard_title, d.code AS standard_code
-                            FROM clauses c
-                            JOIN documents d ON c.doc_id = d.id
-                            WHERE c.id = :clause_id"""),
-                    {"clause_id": feedback.clause_id}
-                ).fetchone()
-            finally:
-                conn2.close()
-            if row:
-                emb = gen_embeddings([row.content])[0]
-                upsert_clause({
-                    "id": row.id,
-                    "doc_id": row.doc_id,
-                    "clause_number": row.clause_number or "",
-                    "clause_title": row.clause_title or "",
-                    "content": row.content,
-                    "standard_code": row.standard_code or "",
-                    "standard_title": row.standard_title,
-                    "page_number": row.page_number or 0,
-                    "content_embedding": emb,
-                })
-        except Exception as e:
-            logger.error("Typesense sync failed for clause %d: %s", feedback.clause_id, e)
-
     return {"message": "反馈已更新"}

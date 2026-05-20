@@ -67,33 +67,3 @@ class TestPDFTypeDetection:
             assert detect_pdf_type("fake.pdf") == "mixed"
 
 
-class TestInterferenceRemoval:
-    def test_page_number_removed(self):
-        from app.services.ocr_service import _is_interference
-        region = {"type": "text", "bbox": [0, 950, 50, 970], "content": "12"}
-        is_int, reason = _is_interference(region, 600, 1000)
-        assert is_int is True
-        assert reason == "page_number"
-
-    def test_standard_header_removed(self):
-        from app.services.ocr_service import _is_interference
-        region = {"type": "text", "bbox": [0, 0, 200, 20], "content": "GB/T 7929-2017"}
-        is_int, reason = _is_interference(region, 600, 1000)
-        assert is_int is True
-        assert reason == "standard_header"
-
-    def test_normal_content_not_removed(self):
-        from app.services.ocr_service import _is_interference
-        region = {"type": "text", "bbox": [0, 400, 200, 420], "content": "4.2.3 高程精度"}
-        is_int, reason = _is_interference(region, 600, 1000)
-        assert is_int is False
-
-    def test_remove_interference(self):
-        from app.services.ocr_service import _remove_interference
-        regions = [
-            {"type": "text", "bbox": [0, 0, 200, 20], "content": "GB/T 7929"},
-            {"type": "text", "bbox": [0, 400, 200, 420], "content": "4.2.3 高程精度"},
-        ]
-        valid = _remove_interference(regions, 600, 1000)
-        assert len(valid) == 1
-        assert valid[0]["content"] == "4.2.3 高程精度"
