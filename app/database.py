@@ -383,3 +383,20 @@ def _ensure_columns():
                     conn.rollback()
     finally:
         conn.close()
+
+    # ── documents: doc_type ──
+    inspector = inspect(engine)
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        if "doc_type" not in doc_cols:
+            try:
+                conn.execute(sa_text(
+                    "ALTER TABLE documents ADD COLUMN doc_type VARCHAR(50) NOT NULL DEFAULT '规范'"
+                ))
+                conn.commit()
+            except Exception as e:
+                logger.warning("Failed to add doc_type on documents: %s", e)
+                conn.rollback()
+    finally:
+        conn.close()

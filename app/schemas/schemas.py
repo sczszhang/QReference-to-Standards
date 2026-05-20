@@ -26,7 +26,7 @@ class TokenResponse(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=0, max_length=500)
     top_k: int = Field(default=10, ge=1, le=100)
-    doc_id: Optional[int] = None
+    doc_code: Optional[str] = None
 
 
 class DocumentInfo(BaseModel):
@@ -34,32 +34,21 @@ class DocumentInfo(BaseModel):
     code: Optional[str] = None
 
 
-# ── Figures ──
-
-class FigureResponse(BaseModel):
-    id: int
-    doc_id: int
-    page_number: int
+class AssetInfo(BaseModel):
+    type: str
+    local_id: str
     caption: Optional[str] = None
-    figure_type: str
-
-
-class HighlightInfo(BaseModel):
-    snippet: Optional[str] = None
-    standard_number: Optional[str] = None
-    clause_number: Optional[str] = None
+    content: Optional[str] = None
 
 
 class SearchResultItem(BaseModel):
-    clause_id: int
-    doc_id: Optional[int] = None
+    doc_code: str
+    doc_title: str
     clause_number: Optional[str] = None
     content: str
-    page_number: Optional[int] = None
-    document: DocumentInfo
     score: float
-    figures: List[FigureResponse] = []
-    highlight: Optional[HighlightInfo] = None
+    page_number: Optional[int] = None
+    assets: List[AssetInfo] = []
 
 
 class SearchResponse(BaseModel):
@@ -109,6 +98,7 @@ class DocumentResponse(BaseModel):
     md_status: Optional[str] = None
     pages_md: Optional[str] = None        # JSON array of per-page markdown
     pages_reviewed: int = 0
+    doc_type: Optional[str] = None
 
 
 class DocumentListResponse(BaseModel):

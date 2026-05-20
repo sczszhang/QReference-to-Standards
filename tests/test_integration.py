@@ -119,7 +119,8 @@ class TestDocuments:
             data={
                 "title": "测试规范",
                 "code": "GB/T 12345-2023",
-                "description": "A test standard"
+                "description": "A test standard",
+                "doc_type": "规范",
             },
             files={"file": ("test.pdf", pdf_content, "application/pdf")}
         )
@@ -127,6 +128,7 @@ class TestDocuments:
         data = resp.json()
         assert data["title"] == "测试规范"
         assert data["code"] == "GB/T 12345-2023"
+        assert data["doc_type"] == "规范"
         assert data["status"] == "pending"
         assert data["id"] > 0
 
@@ -135,7 +137,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "bad file"},
+            data={"title": "bad file", "code": "BAD-001", "doc_type": "规范"},
             files={"file": ("test.txt", b"not a pdf", "text/plain")}
         )
         assert resp.status_code == 400
@@ -166,7 +168,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "单文档查询测试", "code": "GB/T 9999-2023"},
+            data={"title": "单文档查询测试", "code": "GB/T 9999-2023", "doc_type": "规范"},
             files={"file": ("doc.pdf", b"%PDF-1.4 content", "application/pdf")}
         )
         doc_id = resp.json()["id"]
@@ -177,6 +179,7 @@ class TestDocuments:
         data = resp.json()
         assert data["title"] == "单文档查询测试"
         assert data["code"] == "GB/T 9999-2023"
+        assert data["doc_type"] == "规范"
         assert data["id"] == doc_id
 
     def test_get_document_not_found(self, client, auth_header):
@@ -194,7 +197,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "状态测试"},
+            data={"title": "状态测试", "code": "STATUS-001", "doc_type": "收费标准"},
             files={"file": ("status.pdf", b"%PDF", "application/pdf")}
         )
         doc_id = resp.json()["id"]
@@ -212,11 +215,11 @@ class TestDocuments:
         assert resp.status_code == 401
 
     def test_list_after_upload(self, client, auth_header):
-        """Upload a document, then list → total=1."""
+        """Upload a document, then list → total>=1."""
         client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "列表测试"},
+            data={"title": "列表测试", "code": "LIST-001", "doc_type": "规章制度"},
             files={"file": ("list.pdf", b"%PDF", "application/pdf")}
         )
         resp = client.get("/api/documents", headers=auth_header)
@@ -228,7 +231,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "待删除"},
+            data={"title": "待删除", "code": "DEL-001", "doc_type": "规章制度"},
             files={"file": ("del.pdf", b"%PDF", "application/pdf")}
         )
         doc_id = resp.json()["id"]
@@ -252,7 +255,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "待删除"},
+            data={"title": "待删除", "code": "DEL-002", "doc_type": "规章制度"},
             files={"file": ("del.pdf", b"%PDF", "application/pdf")}
         )
         doc_id = resp.json()["id"]
@@ -270,7 +273,7 @@ class TestDocuments:
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "admin doc"},
+            data={"title": "admin doc", "code": "ADMIN-001", "doc_type": "规章制度"},
             files={"file": ("ad.pdf", b"%PDF", "application/pdf")}
         )
         doc_id = resp.json()["id"]
@@ -286,6 +289,52 @@ class TestDocuments:
         """GET non-existent figure → 404."""
         resp = client.get("/api/documents/1/figure/9999", headers=auth_header)
         assert resp.status_code == 404
+
+    def test_upload_non_standard_type(self, client, auth_header):
+        """Upload with non-standard doc_type → success, no GB/T validation."""
+        resp = client.post(
+            "/api/documents/upload",
+            headers=auth_header,
+            data={"title": "收费标准文件", "code": "收费标准-2024-001", "doc_type": "收费标准"},
+            files={"file": ("fee.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["doc_type"] == "收费标准"
+        assert data["code"] == "收费标准-2024-001"
+
+    def test_upload_standard_with_bad_code(self, client, auth_header):
+        """Upload 规范 with invalid code format → 400."""
+        resp = client.post(
+            "/api/documents/upload",
+            headers=auth_header,
+            data={"title": "错误编号", "code": "BAD-CODE", "doc_type": "规范"},
+            files={"file": ("bad.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+        assert resp.status_code == 400
+        assert "格式不正确" in resp.json()["detail"]
+
+    def test_upload_missing_code(self, client, auth_header):
+        """Upload without code → 400 (all types require code)."""
+        resp = client.post(
+            "/api/documents/upload",
+            headers=auth_header,
+            data={"title": "缺少编号", "doc_type": "规章制度"},
+            files={"file": ("nocode.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+        assert resp.status_code == 400
+        assert "编号不能为空" in resp.json()["detail"]
+
+    def test_upload_invalid_doc_type(self, client, auth_header):
+        """Upload with invalid doc_type → 400."""
+        resp = client.post(
+            "/api/documents/upload",
+            headers=auth_header,
+            data={"title": "错误类型", "code": "CODE-001", "doc_type": "不存在的类型"},
+            files={"file": ("badtype.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+        assert resp.status_code == 400
+        assert "无效的文档类型" in resp.json()["detail"]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -307,8 +356,8 @@ class TestSearch:
 
         # Insert a document
         conn.execute(
-            text("INSERT INTO documents (id, title, code, status) VALUES (:id, :title, :code, :status)"),
-            {"id": 1, "title": "地形图图式", "code": "GB/T 7929-2017", "status": "done"}
+            text("INSERT INTO documents (id, title, code, code_normalized, status) VALUES (:id, :title, :code, :code_n, :status)"),
+            {"id": 1, "title": "地形图图式", "code": "GB/T 7929-2017", "code_n": "GB-T-7929-2017", "status": "done"}
         )
         # Insert clauses
         conn.execute(
@@ -337,32 +386,30 @@ class TestSearch:
         assert resp.status_code == 401
 
     def test_search_returns_results(self, client, user_token):
-        """Search query matching seeded clauses → results (fallback to vector search)."""
-        from app.models import SearchResult
+        """Search query matching seeded clauses → results (QMD hybrid search)."""
+        from app.services.document_indexer import QmdResult
         mock_results = [
-            SearchResult(
-                clause_id=1, clause_number="4.2.3",
-                content="1:500地形图高程精度要求为±0.5m",
-                page_number=12, document_title="地形图图式",
-                document_code="GB/T 7929-2017", score=0.89
+            QmdResult(
+                document_id="GB-T-7929-2017",
+                text="4.2.3 1:500地形图高程精度要求为±0.5m",
+                score=0.89,
+                metadata={"code": "GB-T-7929-2017"},
             ),
-            SearchResult(
-                clause_id=2, clause_number="4.2.4",
-                content="1:1000地形图高程精度要求为±1.0m",
-                page_number=12, document_title="地形图图式",
-                document_code="GB/T 7929-2017", score=0.75
+            QmdResult(
+                document_id="GB-T-7929-2017",
+                text="4.2.4 1:1000地形图高程精度要求为±1.0m",
+                score=0.75,
+                metadata={"code": "GB-T-7929-2017"},
             ),
         ]
 
-        with patch("app.services.typesense_service.search",
-                   return_value=None):  # Typesense unavailable → fallback
-            with patch("app.routers.search.search_similar",
-                       return_value=mock_results):
-                resp = client.post(
-                    "/api/search",
-                    headers={"Authorization": f"Bearer {user_token}"},
-                    json={"query": "高程精度", "top_k": 5}
-                )
+        with patch("app.routers.search.indexer.search",
+                   return_value=mock_results):
+            resp = client.post(
+                "/api/search",
+                headers={"Authorization": f"Bearer {user_token}"},
+                json={"query": "高程精度", "top_k": 5}
+            )
         assert resp.status_code == 200
         data = resp.json()
         assert data["query"] == "高程精度"
@@ -371,112 +418,59 @@ class TestSearch:
 
         first = data["results"][0]
         assert first["clause_number"] == "4.2.3"
-        assert first["document"]["title"] == "地形图图式"
-        assert first["document"]["code"] == "GB/T 7929-2017"
-        assert first["page_number"] == 12
+        assert first["doc_title"] == "地形图图式"
+        assert first["doc_code"] == "GB-T-7929-2017"
         assert isinstance(first["score"], float)
-        # Fallback path has no highlight data
-        assert first.get("highlight") is None
+        assert "assets" in first
 
     def test_search_empty_query(self, client, user_token):
         """Search with empty query → 200."""
-        from app.models import SearchResult
-        with patch("app.services.typesense_service.search",
-                   return_value=None):
-            with patch("app.routers.search.search_similar",
-                       return_value=[]):
-                resp = client.post(
-                    "/api/search",
-                    headers={"Authorization": f"Bearer {user_token}"},
-                    json={"query": "", "top_k": 5}
-                )
+        with patch("app.routers.search.indexer.search",
+                   return_value=[]):
+            resp = client.post(
+                "/api/search",
+                headers={"Authorization": f"Bearer {user_token}"},
+                json={"query": "", "top_k": 5}
+            )
         assert resp.status_code == 200
         assert resp.json()["total"] == 0
         assert resp.json()["results"] == []
 
-    def test_search_with_doc_id_filter(self, client, user_token):
-        """Search with doc_id filter → only that doc's results."""
-        from app.models import SearchResult
+    def test_search_with_doc_code_filter(self, client, user_token):
+        """Search with doc_code filter → only that doc's results."""
+        from app.services.document_indexer import QmdResult
         mock_results = [
-            SearchResult(
-                clause_id=1, clause_number="4.2.3",
-                content="1:500地形图高程精度要求为±0.5m",
-                page_number=12, document_title="地形图图式",
-                document_code="GB/T 7929-2017", score=0.89
+            QmdResult(
+                document_id="GB-T-7929-2017",
+                text="4.2.3 1:500地形图高程精度要求为±0.5m",
+                score=0.89,
+                metadata={"code": "GB-T-7929-2017"},
             ),
         ]
-        with patch("app.services.typesense_service.search",
-                   return_value=None):
-            with patch("app.routers.search.search_similar",
-                       return_value=mock_results) as mock_call:
-                resp = client.post(
-                    "/api/search",
-                    headers={"Authorization": f"Bearer {user_token}"},
-                    json={"query": "高程", "doc_id": 1}
-                )
+        with patch("app.routers.search.indexer.search",
+                   return_value=mock_results) as mock_call:
+            resp = client.post(
+                "/api/search",
+                headers={"Authorization": f"Bearer {user_token}"},
+                json={"query": "高程", "doc_code": "GB-T-7929-2017"}
+            )
         assert resp.status_code == 200
         assert resp.json()["total"] == 1
-        mock_call.assert_called_once_with("高程", top_k=10, doc_id=1)
+        mock_call.assert_called_once_with("高程", top_k=10, rerank=True)
 
-    def test_search_returns_markdown_with_figures(self, client, user_token):
-        """Search results should include figures list."""
-        from app.models import SearchResult
+    def test_search_returns_results_with_assets(self, client, user_token):
+        """Search results should include assets list."""
+        from app.services.document_indexer import QmdResult
         mock_results = [
-            SearchResult(
-                clause_id=1, clause_number="4.2.3",
-                content="![示意图](figure://1)\n\n4.2.3 高程精度要求",
-                page_number=12, doc_id=1,
-                document_title="地形图图式",
-                document_code="GB/T 7929-2017", score=0.89
+            QmdResult(
+                document_id="GB-T-7929-2017",
+                text="![示意图](figure://1)\n\n4.2.3 高程精度要求",
+                score=0.89,
+                metadata={"code": "GB-T-7929-2017"},
             ),
         ]
 
-        with patch("app.services.typesense_service.search",
-                   return_value=None):
-            with patch("app.routers.search.search_similar", return_value=mock_results):
-                resp = client.post(
-                    "/api/search",
-                    headers={"Authorization": f"Bearer {user_token}"},
-                    json={"query": "高程精度", "top_k": 5}
-                )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total"] == 1
-        result = data["results"][0]
-        assert "figure://1" in result["content"]
-        assert "![示意图]" in result["content"]
-        # figures field should exist (may be empty since no actual figures in DB)
-        assert "figures" in result
-        assert isinstance(result["figures"], list)
-
-    def test_search_returns_highlight_with_typesense(self, client, user_token):
-        """When Typesense is available, results include highlight info."""
-        from unittest.mock import MagicMock
-        mock_ts_response = {
-            "hits": [
-                {
-                    "document": {
-                        "id": "1", "clause_number": "4.2.3",
-                        "content": "1:500地形图高程精度要求为±0.5m",
-                        "standard_code": "GB/T 7929-2017",
-                        "standard_title": "地形图图式",
-                        "doc_id": 1, "page_number": 12,
-                    },
-                    "text_match_info": {"score": 890000},
-                    "highlights": [
-                        {"field": "content", "snippet": "高程精度要求为<b>±0.5m</b>",
-                         "indices": [0]},
-                    ],
-                }
-            ],
-            "found": 1,
-        }
-
-        with patch("app.services.typesense_service.get_client") as mock_get:
-            mock_client = MagicMock()
-            mock_client.collections.__getitem__.return_value.documents.search.return_value = mock_ts_response
-            mock_get.return_value = mock_client
-
+        with patch("app.routers.search.indexer.search", return_value=mock_results):
             resp = client.post(
                 "/api/search",
                 headers={"Authorization": f"Bearer {user_token}"},
@@ -485,9 +479,13 @@ class TestSearch:
         assert resp.status_code == 200
         data = resp.json()
         assert data["total"] == 1
-        hl = data["results"][0].get("highlight")
-        assert hl is not None
-        assert "±0.5m" in hl["snippet"]
+        result = data["results"][0]
+        assert "figure://1" in result["content"]
+        assert "![示意图]" in result["content"]
+        # assets field should exist (may be empty since no actual assets in DB)
+        assert "assets" in result
+        assert isinstance(result["assets"], list)
+
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -527,37 +525,46 @@ class TestAsk:
         })
         assert resp.status_code == 401
 
-    def test_ask_returns_sse_stream(self, client, user_token):
-        """Ask with valid clause IDs → SSE stream."""
-        # Mock DeepSeek API response
-        async def mock_stream_summary(query, clause_texts):
-            yield "data: " + json.dumps({
-                "choices": [{"delta": {"content": "第一条核心要求是必须遵守测试规范3.1。"}}]
-            }) + "\n\n"
-            yield "data: " + json.dumps({
-                "choices": [{"delta": {"content": "第二条要求参见3.2。"}}]
-            }) + "\n\n"
-            yield "data: [DONE]\n\n"
+    def test_ask_returns_answer(self, client, user_token):
+        """Ask with valid query → returns answer with sources."""
+        from app.services.document_indexer import QmdResult
+        mock_results = [
+            QmdResult(
+                document_id="GB-T-9999-2023",
+                text="3.1 测试规范第一条要求",
+                score=0.92,
+                metadata={"code": "GB-T-9999-2023"},
+            ),
+            QmdResult(
+                document_id="GB-T-9999-2023",
+                text="3.2 测试规范第二条要求",
+                score=0.85,
+                metadata={"code": "GB-T-9999-2023"},
+            ),
+        ]
 
-        with patch("app.routers.ask.stream_summary", mock_stream_summary):
+        with patch("app.services.rag_engine.DocumentIndexer.search", return_value=mock_results):
             resp = client.post(
                 "/api/ask",
                 headers={"Authorization": f"Bearer {user_token}"},
-                json={"query": "测试要求", "clause_ids": [100, 101]}
+                json={"query": "测试要求", "context_chunks": 5}
             )
         assert resp.status_code == 200
-        assert "text/event-stream" in resp.headers["content-type"]
-        assert resp.headers["cache-control"] == "no-cache"
+        data = resp.json()
+        assert data["question"] == "测试要求"
+        assert "answer" in data
+        assert len(data["sources"]) == 2
+        assert data["sources"][0]["doc_code"] == "GB-T-9999-2023"
 
-    def test_ask_empty_clause_ids(self, client, user_token):
-        """Ask with empty clause_ids → 422 (Pydantic validates min_length=1)."""
+    def test_ask_empty_query(self, client, user_token):
+        """Ask with empty query → 422 (Pydantic validates min_length=1)."""
         resp = client.post(
             "/api/ask",
             headers={"Authorization": f"Bearer {user_token}"},
-            json={"query": "nothing", "clause_ids": []}
+            json={"query": "", "context_chunks": 5}
         )
         assert resp.status_code == 422
-        assert "clause_ids" in str(resp.json())
+        assert "query" in str(resp.json())
 
 
 
@@ -630,7 +637,8 @@ $$ S = \\sqrt{x^2 + y^2} $$
 
     def test_phase1_upload_and_markdown(self, client, auth_header):
         """Upload PDF → background processing saves content_md with md_status='pending'."""
-        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+        mock_ocr_result = [{"markdown": self.MOCK_MARKDOWN, "figures": []}]
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=mock_ocr_result):
 
             resp = client.post(
                 "/api/documents/upload",
@@ -641,20 +649,20 @@ $$ S = \\sqrt{x^2 + y^2} $$
             assert resp.status_code == 200
             doc_id = resp.json()["id"]
 
-            # Get document — content_md should be populated by background task
+            # Get document — pages_md should be populated by background task
             resp = client.get(f"/api/documents/{doc_id}", headers=auth_header)
             assert resp.status_code == 200
             data = resp.json()
-            assert data["content_md"] is not None
-            assert "<!-- page=1 -->" in data["content_md"]
-            assert "高程精度" in data["content_md"]
+            assert data["pages_md"] is not None
+            assert "高程精度" in data["pages_md"]
             assert "md_status" in data
             assert data["md_status"] == "pending"
             assert data["page_count"] >= 1
 
     def test_phase2_structure_document(self, client, auth_header):
         """Admin reviews markdown → triggers DeepSeek structuring → clauses created."""
-        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+        mock_ocr_result = [{"markdown": self.MOCK_MARKDOWN, "figures": []}]
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=mock_ocr_result):
 
             # Upload and process
             resp = client.post(
@@ -721,8 +729,9 @@ $$ S = \\sqrt{x^2 + y^2} $$
     
     def test_clause_review_and_vectorization(self, client, auth_header, user_token):
         """Admin reviews clause → sets is_corrected → triggers vector embedding."""
-        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
-    
+        mock_ocr_result = [{"markdown": self.MOCK_MARKDOWN, "figures": []}]
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=mock_ocr_result):
+
             # Upload and structure (same flow as phase 2 test)
             resp = client.post(
                 "/api/documents/upload",
@@ -781,8 +790,9 @@ $$ S = \\sqrt{x^2 + y^2} $$
             assert len(embedding) == 768
     
     def test_rag_ask_endpoint(self, client, auth_header, user_token):
-        """Ask endpoint in RAG mode returns SSE stream with markdown fragments."""
-        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
+        """Ask endpoint in RAG mode returns answer with markdown fragments."""
+        mock_ocr_result = [{"markdown": self.MOCK_MARKDOWN, "figures": []}]
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=mock_ocr_result):
 
             # Upload + structure to create clauses with md_offset/md_length
             resp = client.post(
@@ -816,14 +826,14 @@ $$ S = \\sqrt{x^2 + y^2} $$
             clauses = resp.json()["items"]
             clause_ids = [c["id"] for c in clauses]
 
-            # Ask with RAG mode — mock the streaming response
-            async def mock_stream(query, clause_texts):
-                yield "data: " + json.dumps({
-                    "choices": [{"delta": {"content": "高程精度核心要求：平面控制测量应包含水准测量。"}}]
-                }, ensure_ascii=False) + "\n\n"
-                yield "data: [DONE]\n\n"
-
-            with patch("app.routers.ask.stream_summary", mock_stream):
+            # Ask with RAG mode — mock RagEngine
+            with patch("app.routers.ask.rag_engine.ask") as mock_ask:
+                mock_ask.return_value = {
+                    "question": "高程精度要求",
+                    "answer": "高程精度核心要求：平面控制测量应包含水准测量。",
+                    "sources": [{"doc_code": "CH/T 2011-2023", "clause_number": "4.2", "content": "平面控制测量应包括下列内容", "score": 0.95}],
+                    "referenced_assets": [],
+                }
                 resp = client.post(
                     "/api/ask",
                     headers={"Authorization": f"Bearer {user_token}"},
@@ -835,14 +845,14 @@ $$ S = \\sqrt{x^2 + y^2} $$
                     }
                 )
             assert resp.status_code == 200
-            assert "text/event-stream" in resp.headers["content-type"]
-            body = resp.text
-            assert "高程精度" in body
+            data = resp.json()
+            assert "高程精度" in data["answer"]
 
     def test_structure_rejects_unreviewed(self, client, auth_header):
         """POST /structure on non-reviewed document returns 400."""
-        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=self.MOCK_MARKDOWN):
-    
+        mock_ocr_result = [{"markdown": self.MOCK_MARKDOWN, "figures": []}]
+        with patch("app.services.glm_ocr_service.convert_images_to_markdown", return_value=mock_ocr_result):
+
             resp = client.post(
                 "/api/documents/upload",
                 headers=auth_header,
@@ -850,7 +860,7 @@ $$ S = \\sqrt{x^2 + y^2} $$
                 files={"file": ("unreviewed.pdf", b"%PDF-1.4", "application/pdf")}
             )
             doc_id = resp.json()["id"]
-    
+
             # md_status is 'pending', not 'reviewed' → 400
             resp = client.post(f"/api/documents/{doc_id}/structure", headers=auth_header)
             assert resp.status_code == 400

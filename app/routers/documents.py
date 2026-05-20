@@ -19,6 +19,7 @@ router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 # Pattern for Chinese standard codes: e.g. GB/T 7929-2017, CJJ 8-2011, CH/T 2008-2005
 _CODE_PATTERN = re.compile(r"^[A-Z]{1,6}(/[A-Z]{1,6})?\s*\d+(\.\d+)*-\d{4}$")
+_DOC_TYPES = {"规范", "收费标准", "规章制度", "法律法规", "合同模板", "技术方案"}
 
 
 def _set_status(doc_id: int, status: str, pages_total: int = 0, pages_processed: int = 0):
@@ -48,8 +49,101 @@ def _doc_from_row(row):
         created_at=str(row.created_at) if row.created_at else "",
         content_md=getattr(row, "content_md", None),
         md_status=getattr(row, "md_status", None),
+        pages_md=getattr(row, "pages_md", None),
+        pages_reviewed=getattr(row, "pages_reviewed", 0),
+        doc_type=getattr(row, "doc_type", "规范"),
     )
 
+
+
+def _save_figures_from_glm_ocr(doc_id: int, ocr_results: list[dict]) -> list[list[int]]:
+    """Extract and save figure images from GLM-OCR results.
+
+    Returns per-page list of figure IDs: [[id1, id2, ...], [id3, ...], ...].
+    """
+    conn = get_connection()
+    figure_ids_by_page: list[list[int]] = [[] for _ in ocr_results]
+    fig_save_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+    fig_save_dir.mkdir(parents=True, exist_ok=True)
+
+    figure_counter = 0
+    try:
+        for page_idx, page_data in enumerate(ocr_results):
+            for fig in page_data.get("figures", []):
+                pil_img = fig.get("pil_image")
+                if pil_img is None:
+                    continue
+
+                label = fig.get("label", "figure")
+                if label in ("figure", "image"):
+                    figure_type = "figure"
+                elif label == "table":
+                    figure_type = "table"
+                elif label == "equation":
+                    figure_type = "formula"
+                else:
+                    figure_type = "figure"
+
+                figure_counter += 1
+                fig_filename = f"{figure_counter}_{label}.jpg"
+                fig_path = fig_save_dir / fig_filename
+                pil_img.save(str(fig_path), "JPEG", quality=90)
+
+                bbox_norm = fig.get("bbox_norm")
+                fig_content = fig.get("content", "")
+
+                result = conn.execute(
+                    text("""INSERT INTO figures
+                        (doc_id, page_number, bbox_json, caption, image_path, figure_type)
+                        VALUES (:doc_id, :page_number, :bbox_json, :caption, :image_path, :figure_type)"""),
+                    {
+                        "doc_id": doc_id,
+                        "page_number": page_idx + 1,
+                        "bbox_json": json.dumps(bbox_norm),
+                        "caption": fig_content,
+                        "image_path": str(fig_path),
+                        "figure_type": figure_type,
+                    }
+                )
+                figure_ids_by_page[page_idx].append(result.lastrowid)
+            conn.commit()
+    finally:
+        conn.close()
+
+    return figure_ids_by_page
+
+
+def _replace_figure_refs(pages_md_list: list[str], figure_ids_by_page: list[list[int]]) -> list[str]:
+    """Replace GLM-OCR image references with figure://{id} links.
+
+    GLM-OCR's resolve_image_regions inserts ``![Image {p}-{n}](imgs/cropped_page{p}_idx{n}.jpg)``
+    into the per-page markdown. This replaces the Nth such reference on each page
+    with ``![figure](figure://{figure_id})`` using the saved figure IDs.
+
+    Args:
+        pages_md_list: Per-page markdown strings.
+        figure_ids_by_page: Per-page list of figure DB IDs, same length as pages_md_list.
+
+    Returns:
+        Updated pages_md_list with image refs replaced.
+    """
+    pattern = re.compile(r"!\[Image\s+\d+-\d+\]\(imgs/cropped_page\d+_idx\d+\.jpg\)")
+    updated = []
+    for page_idx, (md, fig_ids) in enumerate(zip(pages_md_list, figure_ids_by_page)):
+        if not fig_ids:
+            updated.append(md)
+            continue
+
+        def _replacer(match, ids=iter(fig_ids)):
+            fid = next(ids, None)
+            if fid is None:
+                return match.group(0)
+            return f"![figure](figure://{fid})"
+
+        new_md = pattern.sub(_replacer, md)
+        updated.append(new_md)
+
+    return updated
 
 
 def process_document(doc_id: int, file_path: str):
@@ -102,24 +196,45 @@ def process_document(doc_id: int, file_path: str):
     logger.info("文档 %d: 使用 GLM-OCR …", doc_id)
     from app.services.glm_ocr_service import convert_images_to_markdown
     page_paths = [str(page_img_dir / f"{i+1}.jpg") for i in range(total_pages)]
-    content_md = convert_images_to_markdown(page_paths)
-    logger.info("文档 %d: GLM-OCR 完成, %d 字", doc_id, len(content_md))
+    ocr_results = convert_images_to_markdown(page_paths)
+    logger.info("文档 %d: GLM-OCR 完成, 共 %d 页", doc_id, len(ocr_results))
+
+    # Extract markdown list
+    pages_md_list = [p.get("markdown", "") for p in ocr_results]
+
+    # Save figures to disk and DB — returns per-page figure IDs
+    figure_ids_by_page = _save_figures_from_glm_ocr(doc_id, ocr_results)
+    total_figures = sum(len(ids) for ids in figure_ids_by_page)
+    if total_figures > 0:
+        logger.info("文档 %d: 保存 %d 个图形区域", doc_id, total_figures)
+        # Replace GLM-OCR image refs with figure://{id} refs
+        pages_md_list = _replace_figure_refs(pages_md_list, figure_ids_by_page)
 
     # Build page_map (1-based index — entity page numbers no longer captured)
     page_map = {str(i): i for i in range(1, total_pages + 1)}
 
-    # Save to DB
+    # Build initial content_md from pages so it's available immediately
+    parts = []
+    for i, page_md in enumerate(pages_md_list):
+        content = page_md if isinstance(page_md, str) else ""
+        if content and content.strip():
+            parts.append(f"<!-- page={i+1} -->\n\n{content.strip()}")
+    content_md = "\n\n".join(parts)
+
+    # Save per-page markdown to DB (pages_md as JSON array)
     conn = get_connection()
     try:
         conn.execute(
-            text("UPDATE documents SET content_md = :md, md_status = 'pending', "
-                 "page_count = :count, page_map = :page_map WHERE id = :id"),
-            {"md": content_md, "count": total_pages,
+            text("UPDATE documents SET pages_md = :pages_md, content_md = :content_md, "
+                 "md_status = 'pending', page_count = :count, page_map = :page_map WHERE id = :id"),
+            {"pages_md": json.dumps(pages_md_list, ensure_ascii=False),
+             "content_md": content_md,
+             "count": total_pages,
              "page_map": json.dumps(page_map), "id": doc_id}
         )
         conn.commit()
-        logger.info("文档 %d: 保存 %d 字 Markdown, md_status=pending",
-                     doc_id, len(content_md))
+        logger.info("文档 %d: 保存 %d 页 Markdown, md_status=pending",
+                     doc_id, len(pages_md_list))
     finally:
         conn.close()
 
@@ -145,21 +260,28 @@ async def structure_document_clauses(doc_id: int):
 
         inserted = 0
         for clause in clauses:
+            clause_number = clause.get("clause_number", "") or ""
+            # Derive chapter_title as the parent in the numbering hierarchy
+            # "1" → "0" (0 = this standard), "1.1" → "1", "1.1.1" → "1.1"
+            parts = clause_number.split(".")
+            chapter_title = "0" if len(parts) <= 1 else ".".join(parts[:-1])
+
             conn.execute(
                 text("""INSERT INTO clauses
                     (doc_id, clause_number, clause_title, content, clause_type,
-                     page_number, keywords, md_offset, md_length, is_corrected)
+                     page_number, keywords, chapter_title, md_offset, md_length, is_corrected)
                     VALUES (:doc_id, :clause_number, :clause_title, :content,
                             :clause_type, :page_number, :keywords,
-                            :md_offset, :md_length, 0)"""),
+                            :chapter_title, :md_offset, :md_length, 0)"""),
                 {
                     "doc_id": doc_id,
-                    "clause_number": clause.get("clause_number", ""),
+                    "clause_number": clause_number,
                     "clause_title": clause.get("title", ""),
                     "content": clause.get("content", ""),
-                    "clause_type": clause.get("type", "normal"),
+                    "clause_type": "normal",
                     "page_number": clause.get("page", 0),
                     "keywords": json.dumps(clause.get("keywords", []), ensure_ascii=False),
+                    "chapter_title": chapter_title,
                     "md_offset": clause.get("md_offset", 0),
                     "md_length": clause.get("md_length", 0),
                 }
@@ -172,6 +294,29 @@ async def structure_document_clauses(doc_id: int):
         conn.commit()
         logger.info("Document %d: structured %d clauses from reviewed markdown",
                      doc_id, inserted)
+
+        # Build vector embeddings for search — vss_clauses was emptied during reprocess
+        if inserted > 0:
+            try:
+                clause_rows = conn.execute(
+                    text("SELECT id, content FROM clauses WHERE doc_id = :doc_id"),
+                    {"doc_id": doc_id}
+                ).fetchall()
+                new_ids = [r.id for r in clause_rows]
+                new_contents = [r.content for r in clause_rows]
+                if new_ids:
+                    from app.services.vector_service import embed_texts
+                    embeddings = embed_texts(new_contents)
+                    conn.execute(
+                        text("INSERT INTO vss_clauses (clause_id, embedding) VALUES (:clause_id, :embedding)"),
+                        [{"clause_id": cid, "embedding": json.dumps(emb)}
+                         for cid, emb in zip(new_ids, embeddings)]
+                    )
+                    conn.commit()
+                    logger.info("Document %d: inserted %d vectors", doc_id, len(new_ids))
+            except Exception as vec_err:
+                logger.error("Failed to build vectors for doc %d: %s", doc_id, vec_err)
+
         return {"message": f"Structured {inserted} clauses", "total": inserted}
     finally:
         conn.close()
@@ -195,13 +340,13 @@ def check_duplicate(title: str, code: str, file_hash: str) -> dict | None:
                 {"code": code}
             ).fetchone()
             if row:
-                return {"field": "code", "message": f"规范编号已存在 (文档: {row.title})"}
+                return {"field": "code", "message": f"文档编号已存在 (文档: {row.title})"}
         row = conn.execute(
             text("SELECT id, code FROM documents WHERE title = :title"),
             {"title": title}
         ).fetchone()
         if row:
-            return {"field": "title", "message": f"规范名称已存在 (编号: {row.code or 'N/A'})"}
+            return {"field": "title", "message": f"文档名称已存在 (编号: {row.code or 'N/A'})"}
     finally:
         conn.close()
     return None
@@ -214,12 +359,19 @@ async def upload_document(
     title: str = Form(...),
     code: str = Form(""),
     description: str = Form(""),
+    doc_type: str = Form("规范"),
     user: dict = Depends(require_admin)
 ):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
 
-    if code and not _CODE_PATTERN.match(code):
+    if doc_type not in _DOC_TYPES:
+        raise HTTPException(status_code=400, detail=f"无效的文档类型，可选：{', '.join(sorted(_DOC_TYPES))}")
+
+    if not code or not code.strip():
+        raise HTTPException(status_code=400, detail="文档编号不能为空")
+
+    if doc_type == "规范" and not _CODE_PATTERN.match(code):
         raise HTTPException(status_code=400, detail="规范编号格式不正确，示例：GB/T 7929-2017")
 
     # Check duplicate before saving
@@ -237,8 +389,8 @@ async def upload_document(
 
     conn = get_connection()
     result = conn.execute(
-        text("INSERT INTO documents (title, code, description, filename, file_path, file_hash) VALUES (:title, :code, :description, :filename, :file_path, :file_hash)"),
-        {"title": title, "code": code, "description": description, "filename": filename, "file_path": file_path, "file_hash": file_hash}
+        text("INSERT INTO documents (title, code, description, filename, file_path, file_hash, doc_type) VALUES (:title, :code, :description, :filename, :file_path, :file_hash, :doc_type)"),
+        {"title": title, "code": code, "description": description, "filename": filename, "file_path": file_path, "file_hash": file_hash, "doc_type": doc_type}
     )
     doc_id = result.lastrowid
     conn.commit()
@@ -255,7 +407,8 @@ async def upload_document(
         filename=filename,
         page_count=0,
         status="pending",
-        created_at=""
+        created_at="",
+        doc_type=doc_type
     )
 
 
@@ -377,6 +530,26 @@ def get_page_image(doc_id: int, page_num: int, user: dict = Depends(optional_use
     return Response(content=data, media_type="image/jpeg")
 
 
+@router.get("/{doc_id}/figures")
+def list_figures(doc_id: int, user: dict = Depends(get_current_user)):
+    """List all figures for a document."""
+    conn = get_connection()
+    rows = conn.execute(
+        text("""SELECT id, doc_id, page_number, bbox_json, caption, image_path, figure_type, created_at
+                FROM figures WHERE doc_id = :doc_id ORDER BY page_number, id"""),
+        {"doc_id": doc_id}
+    ).fetchall()
+    conn.close()
+    return [{
+        "id": r.id,
+        "doc_id": r.doc_id,
+        "page_number": r.page_number,
+        "caption": r.caption or "",
+        "figure_type": r.figure_type,
+        "image_url": f"/api/documents/{doc_id}/figure/{r.id}",
+    } for r in rows]
+
+
 @router.get("/{doc_id}/figure/{figure_id}")
 def get_figure_image(doc_id: int, figure_id: int, user: dict = Depends(optional_user)):
     """Return a cropped figure image by figure ID."""
@@ -407,7 +580,7 @@ def get_marker_image(doc_id: int, name: str, user: dict = Depends(optional_user)
 
 # ── Clause Review / Audit (Admin) ──
 
-from app.schemas.schemas import ClauseUpdateRequest, MdUpdateRequest, ReviewStateUpdate
+from app.schemas.schemas import ClauseUpdateRequest, MdUpdateRequest, ReviewStateUpdate, PagesMdRequest
 
 
 @router.get("/{doc_id}/clauses")
@@ -554,6 +727,44 @@ def delete_clause(clause_id: int, user: dict = Depends(require_admin)):
         conn.close()
 
 
+@router.post("/{doc_id}/rebuild-vectors")
+def rebuild_vectors(doc_id: int, user: dict = Depends(require_admin)):
+    """从已结构化的条款数据重建向量索引，无需重新调用 DeepSeek。"""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            text("SELECT id, content FROM clauses WHERE doc_id = :doc_id"),
+            {"doc_id": doc_id}
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=400, detail="该文档暂无结构化条款数据")
+
+        clause_ids = [r.id for r in rows]
+        contents = [r.content for r in rows]
+
+        # 清理旧向量
+        placeholders = ", ".join(f":id_{i}" for i in range(len(clause_ids)))
+        conn.execute(
+            text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
+            {f"id_{i}": cid for i, cid in enumerate(clause_ids)}
+        )
+        conn.commit()
+
+        # 生成并插入新向量
+        from app.services.vector_service import embed_texts
+        embeddings = embed_texts(contents)
+        conn.execute(
+            text("INSERT INTO vss_clauses (clause_id, embedding) VALUES (:clause_id, :embedding)"),
+            [{"clause_id": cid, "embedding": json.dumps(emb)} for cid, emb in zip(clause_ids, embeddings)]
+        )
+        conn.commit()
+
+        logger.info("Document %d: rebuilt %d vectors", doc_id, len(clause_ids))
+        return {"message": f"已为 {len(clause_ids)} 条条款重建向量索引"}
+    finally:
+        conn.close()
+
+
 @router.get("/{doc_id}/clauses/stats")
 def clause_review_stats(doc_id: int, user: dict = Depends(require_admin)):
     conn = get_connection()
@@ -661,6 +872,100 @@ async def trigger_structure(doc_id: int, user: dict = Depends(require_admin)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/{doc_id}/extract-figures")
+def extract_figures(doc_id: int, background_tasks: BackgroundTasks,
+                    user: dict = Depends(require_admin), check: bool = False):
+    """Re-run GLM-OCR on existing page images to extract figures.
+
+    If ``check=true``, only return the existing figure count without starting extraction.
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id, title FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+
+        # Check if figures already exist
+        existing = conn.execute(
+            text("SELECT COUNT(*) FROM figures WHERE doc_id = :id"),
+            {"id": doc_id}
+        ).scalar() or 0
+
+        if check:
+            return {"existing_figures": existing}
+
+        page_img_dir = PAGE_IMAGES_DIR / str(doc_id)
+        if not page_img_dir.exists():
+            raise HTTPException(status_code=400, detail="Page images not found — reprocess the document first")
+
+        page_files = sorted(
+            [str(f) for f in page_img_dir.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png")],
+            key=lambda p: int(Path(p).stem)
+        )
+        if not page_files:
+            raise HTTPException(status_code=400, detail="No page images found")
+
+        # Clear existing figures for this document
+        conn.execute(text("DELETE FROM figures WHERE doc_id = :id"), {"id": doc_id})
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Clean up figure image directory
+    fig_dir = PAGE_IMAGES_DIR / str(doc_id) / "figures"
+    if fig_dir.exists():
+        shutil.rmtree(fig_dir, ignore_errors=True)
+
+    # Run GLM-OCR on page images in background (MaaS API is slow per page)
+    background_tasks.add_task(_run_figure_extraction, doc_id, page_files)
+    logger.info("文档 %d: 图形提取已加入后台任务 (%d 页, 原图形 %d 个)",
+                doc_id, len(page_files), existing)
+
+    return {"message": "Figure extraction started in background", "status": "processing",
+            "existing_figures": existing}
+
+
+def _run_figure_extraction(doc_id: int, page_files: list[str]):
+    """Run GLM-OCR and save figures (called as background task).
+
+    Also updates the existing ``pages_md`` with replaced figure refs.
+    """
+    logger.info("文档 %d: 开始后台图形提取 (%d 页)", doc_id, len(page_files))
+    try:
+        from app.services.glm_ocr_service import convert_images_to_markdown
+        ocr_results = convert_images_to_markdown(page_files)
+        figure_ids_by_page = _save_figures_from_glm_ocr(doc_id, ocr_results)
+        total_figures = sum(len(ids) for ids in figure_ids_by_page)
+        logger.info("文档 %d: 后台图形提取完成, 共 %d 个", doc_id, total_figures)
+
+        if total_figures == 0:
+            return
+
+        # Update existing pages_md with figure refs
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                text("SELECT pages_md FROM documents WHERE id = :id"), {"id": doc_id}
+            ).fetchone()
+            if row and row.pages_md:
+                pages_md_list = json.loads(row.pages_md)
+                if len(pages_md_list) == len(figure_ids_by_page):
+                    pages_md_list = _replace_figure_refs(pages_md_list, figure_ids_by_page)
+                    conn.execute(
+                        text("UPDATE documents SET pages_md = :md WHERE id = :id"),
+                        {"md": json.dumps(pages_md_list, ensure_ascii=False), "id": doc_id}
+                    )
+                    conn.commit()
+                    logger.info("文档 %d: pages_md 已更新图形引用", doc_id)
+        finally:
+            conn.close()
+    except Exception:
+        logger.exception("文档 %d: 后台图形提取失败", doc_id)
+
+
 @router.put("/{doc_id}/md")
 def update_document_markdown(doc_id: int, req: MdUpdateRequest, user: dict = Depends(require_admin)):
     """Save reviewed markdown to document and set md_status='reviewed'."""
@@ -679,6 +984,68 @@ def update_document_markdown(doc_id: int, req: MdUpdateRequest, user: dict = Dep
         return {"message": "Markdown saved and marked as reviewed"}
     finally:
         conn.close()
+
+
+@router.put("/{doc_id}/pages-md")
+def save_pages_md(doc_id: int, req: PagesMdRequest, user: dict = Depends(require_admin)):
+    """Save edited per-page markdown array (JSON)."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT id FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        conn.execute(
+            text("UPDATE documents SET pages_md = :md WHERE id = :id"),
+            {"md": req.pages_md, "id": doc_id}
+        )
+        conn.commit()
+        return {"message": "Pages markdown saved"}
+    finally:
+        conn.close()
+
+
+@router.post("/{doc_id}/merge-pages")
+async def merge_pages(doc_id: int, user: dict = Depends(require_admin)):
+    """Merge reviewed per-page markdown into content_md,
+    set md_status='reviewed', then trigger DeepSeek structuring."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT pages_md FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        if not row or not row.pages_md:
+            raise HTTPException(status_code=400, detail="No pages_md data found")
+
+        pages_md_list = json.loads(row.pages_md)
+
+        # Normalise: support both [{content,checked},...] and ["string",...] formats
+        def _extract_content(item):
+            if isinstance(item, dict):
+                return item.get("content", "")
+            return item if isinstance(item, str) else ""
+
+        # Concatenate with page markers
+        parts = []
+        for i, page_md in enumerate(pages_md_list):
+            content = _extract_content(page_md)
+            if content and content.strip():
+                parts.append(f"<!-- page={i+1} -->\n\n{content.strip()}")
+
+        content_md = "\n\n".join(parts)
+
+        conn.execute(
+            text("UPDATE documents SET content_md = :md, md_status = 'reviewed', "
+                 "pages_reviewed = :reviewed WHERE id = :id"),
+            {"md": content_md, "id": doc_id, "reviewed": len(pages_md_list)}
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Trigger structuring
+    return await structure_document_clauses(doc_id)
 
 
 @router.get("/{doc_id}/review-state")

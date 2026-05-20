@@ -7,9 +7,19 @@
   <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
+  <div class="bg-ambient"></div>
   <header class="app-header">
     <div class="header-brand">
-      <div class="brand-icon"></div>
+      <div class="brand-icon">
+        <svg viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="18" cy="18" r="16" stroke="#F97316" stroke-width="0.8" fill="none" opacity="0.25"/>
+          <circle cx="18" cy="18" r="11" stroke="#F97316" stroke-width="0.6" fill="none" opacity="0.15"/>
+          <polygon points="18,4 13,16 23,16" fill="#F97316"/>
+          <polygon points="18,32 13,20 23,20" fill="#9C958E"/>
+          <circle cx="18" cy="18" r="2" fill="#F97316"/>
+          <line x1="18" y1="1" x2="18" y2="4" stroke="#F97316" stroke-width="1.4" stroke-linecap="round"/>
+	        </svg>
+	      </div>
       <span>管理后台</span>
     </div>
     <div class="header-actions">
@@ -57,20 +67,33 @@
 
           <!-- Upload Form -->
           <form class="upload-form" id="upload-form" style="margin-bottom:24px">
-            <h3>上传新规范</h3>
+            <h3>上传新文档</h3>
             <div class="form-row">
               <div class="form-group">
-                <label>规范名称 *</label>
+                <label>文档类型 *</label>
+                <select name="doc_type" id="upload-doc-type" required style="padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:14px;font-family:var(--font-body);outline:none">
+                  <option value="规范">规范</option>
+                  <option value="收费标准">收费标准</option>
+                  <option value="规章制度">规章制度</option>
+                  <option value="法律法规">法律法规</option>
+                  <option value="合同模板">合同模板</option>
+                  <option value="技术方案">技术方案</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label id="upload-title-label">规范名称 *</label>
                 <input type="text" name="title" required placeholder="如：1:500 1:1000 1:2000地形图图式">
               </div>
               <div class="form-group">
-                <label>规范编号</label>
-                <input type="text" name="code" placeholder="如：GB/T 7929-2017">
+                <label id="upload-code-label">规范编号 *</label>
+                <input type="text" name="code" required placeholder="如：GB/T 7929-2017">
               </div>
             </div>
             <div class="form-group">
               <label>描述</label>
-              <input type="text" name="description" placeholder="规范内容简介（可选）">
+              <input type="text" name="description" placeholder="文档内容简介（可选）">
             </div>
             <div class="form-group">
               <label>PDF 文件 *</label>
@@ -80,7 +103,7 @@
             <span style="font-size:12px;color:var(--text-muted);margin-left:12px">上传后自动进行 OCR 识别和向量索引</span>
           </form>
 
-          <!-- Batch Upload -->
+          <!-- Batch Upload (temporarily disabled)
           <div class="upload-form">
             <h3>批量上传</h3>
             <div class="batch-upload-area" id="batch-upload-area">
@@ -92,14 +115,27 @@
             <div class="batch-results" id="batch-results"></div>
             <button class="btn btn-primary" id="batch-upload-btn" style="width:auto;margin-top:16px;display:none">开始上传</button>
           </div>
+          -->
 
           <!-- Document Table -->
           <div style="margin-top:28px">
+            <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+              <select id="doc-type-filter" style="padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px">
+                <option value="">全部类型</option>
+                <option value="规范">规范</option>
+                <option value="收费标准">收费标准</option>
+                <option value="规章制度">规章制度</option>
+                <option value="法律法规">法律法规</option>
+                <option value="合同模板">合同模板</option>
+                <option value="技术方案">技术方案</option>
+              </select>
+            </div>
             <table class="doc-table">
               <thead>
                 <tr>
-                  <th>规范名称</th>
-                  <th>规范编号</th>
+                  <th>文档名称</th>
+                  <th>文档编号</th>
+                  <th>类型</th>
                   <th>页数</th>
                   <th>状态 / 进度</th>
                   <th>上传时间</th>
@@ -107,7 +143,7 @@
                 </tr>
               </thead>
               <tbody id="doc-table-body">
-                <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
+                <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>
               </tbody>
             </table>
           </div>
@@ -171,8 +207,12 @@
               </div>
               <div class="upload-form" style="margin-bottom:0">
                 <h3>条文内容</h3>
-                <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">当前条文内容（可编辑）</div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <span style="font-size:12px;color:var(--text-muted)">当前条文内容（可编辑）</span>
+                  <button class="btn btn-ghost btn-xs" id="fd-toggle-preview">预览渲染效果</button>
+                </div>
                 <textarea id="fd-clause-content" style="width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical"></textarea>
+                <div id="fd-content-preview" style="display:none;width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:13px;line-height:1.8;color:var(--text-secondary);overflow-y:auto"></div>
                 <div class="form-group" style="margin-top:12px">
                   <label>管理员备注</label>
                   <textarea id="fd-admin-note" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical;min-height:60px"></textarea>
@@ -251,6 +291,7 @@
                     <div id="review-content-display" class="review-content-rendered"></div>
                     <textarea id="review-content-edit" rows="8" style="display:none"></textarea>
                     <button type="button" id="review-edit-toggle" class="btn btn-sm" style="margin-top:4px">编辑正文</button>
+                    <button type="button" id="review-insert-figure" class="btn btn-sm" style="margin-top:4px">插入图片</button>
                   </label>
                 </div>
                 <div class="review-form-actions">
@@ -269,9 +310,9 @@
         <!-- Markdown Review Tab -->
         <div class="tab-content" id="tab-mdreview">
             <div class="admin-header">
-                <h3>Markdown 章节审核</h3>
+                <h3>Markdown 逐页审核</h3>
                 <span style="font-size:12px;color:var(--text-muted);margin-left:12px">
-                    对照原图，按章节修正 OCR 错误。支持合并/拆分章节、保存进度
+                    对照原图逐页审核 OCR 结果，全部完成后合并为完整 Markdown 并触发结构化
                 </span>
             </div>
             <div class="mdreview-container">
@@ -282,8 +323,8 @@
                     <span id="mdreview-status" class="review-stats"></span>
                     <span id="mdreview-unsaved-hint" style="display:none;font-size:12px;color:var(--warning)">有未保存的修改</span>
                     <span style="flex:1"></span>
-                    <button id="mdreview-save-state" class="btn btn-primary btn-sm">保存进度</button>
-                    <button id="mdreview-complete" class="btn btn-primary btn-sm" style="background:var(--success)">审核完成，触发 DeepSeek 结构化</button>
+                    <button id="mdreview-save-pages" class="btn btn-primary btn-sm">保存当前修改</button>
+                    <button id="mdreview-complete" class="btn btn-primary btn-sm" style="background:var(--success)">合并并结构化</button>
                 </div>
                 <div class="mdreview-main" id="mdreview-main" style="display:none">
                     <div class="mdreview-left">
@@ -297,11 +338,30 @@
                         </div>
                     </div>
                     <div class="mdreview-right">
-                        <div class="mdreview-chapter-toolbar">
-                            <span id="mdreview-chapter-count">共 0 个章节</span>
+                        <div class="mdreview-page-header">
+                            <span id="mdreview-page-title">第 1 页</span>
+                            <label class="mdreview-reviewed-check">
+                                <input type="checkbox" id="mdreview-page-checked"> 已审核
+                            </label>
                         </div>
-                        <div class="mdreview-chapter-list" id="mdreview-chapter-list">
-                            <!-- chapter cards rendered here -->
+                        <div style="display:flex;flex-direction:column;height:100%;overflow:hidden;padding:12px">
+                            <div style="display:flex;gap:8px;margin-bottom:8px;flex-shrink:0">
+                                <button id="mdreview-insert-h2" class="btn btn-xs btn-ghost" title="插入二级标题">H2</button>
+                                <button id="mdreview-insert-h3" class="btn btn-xs btn-ghost" title="插入三级标题">H3</button>
+                                <span style="width:1px;background:var(--border)"></span>
+                                <button id="mdreview-insert-bold" class="btn btn-xs btn-ghost" title="加粗"><b>B</b></button>
+                                <button id="mdreview-insert-italic" class="btn btn-xs btn-ghost" title="斜体"><i>I</i></button>
+                                <span style="width:1px;background:var(--border)"></span>
+                                <button id="mdreview-insert-ul" class="btn btn-xs btn-ghost" title="无序列表">-</button>
+                                <button id="mdreview-insert-ol" class="btn btn-xs btn-ghost" title="有序列表">1.</button>
+                                <span style="width:1px;background:var(--border)"></span>
+                                <button id="mdreview-insert-table" class="btn btn-xs btn-ghost" title="插入表格">表格</button>
+                                <span style="width:1px;background:var(--border)"></span>
+                                <button id="mdreview-insert-figure" class="btn btn-xs btn-ghost" title="插入图片">图片</button>
+                                <span style="flex:1"></span>
+                                <span style="font-size:11px;color:var(--text-muted);line-height:24px">Markdown</span>
+                            </div>
+                            <textarea id="mdreview-page-editor" class="mdreview-page-editor" placeholder="此页 OCR 识别结果..."></textarea>
                         </div>
                     </div>
                 </div>
@@ -312,6 +372,19 @@
   </div>
 
   <div class="toast-container" id="toast-container"></div>
+
+  <!-- Figure Browser Modal -->
+  <div class="feedback-modal-overlay" id="figure-browser-overlay" style="display:none" onclick="if(event.target===this)closeFigureBrowser()">
+    <div class="feedback-modal" style="width:700px;max-width:90vw">
+      <h3>选择图片</h3>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">
+        点击图片将其引用 <code>![figure](figure://{id})</code> 插入到当前编辑位置
+      </div>
+      <div id="figure-browser-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px"></div>
+      <div id="figure-browser-empty" style="display:none;text-align:center;padding:32px;color:var(--text-muted)">该文档暂无图形</div>
+    </div>
+  </div>
+
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="/static/js/app.js"></script>
   <script>initAdminPage();</script>
