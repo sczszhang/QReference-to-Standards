@@ -31,6 +31,8 @@ class WritingAssistant:
         if not config.DEEPSEEK_API_KEY:
             return {
                 "session_id": str(uuid.uuid4()),
+                "doc_type": doc_type,
+                "input_method": input_method,
                 "revised_text": content,
                 "changes": [],
                 "referenced_standards": [],
@@ -47,6 +49,8 @@ class WritingAssistant:
 
         session_id = str(uuid.uuid4())
         result["session_id"] = session_id
+        result["doc_type"] = doc_type
+        result["input_method"] = input_method
         result["referenced_standards"] = result.get("referenced_standards", [])
 
         if input_method == "paste":
