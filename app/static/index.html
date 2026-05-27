@@ -43,6 +43,126 @@
       <div class="search-hint">支持自然语言搜索 · 例：1:500地形图高程精度、管线测量规范要求</div>
     </div>
 
+    <!-- Writing Assistant Entry -->
+    <div class="writing-assistant-entry" id="writing-assistant-entry" onclick="toggleWritingAssistant()">
+      <div class="wa-entry-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+          <line x1="16" y1="13" x2="8" y2="13"/>
+          <line x1="16" y1="17" x2="8" y2="17"/>
+          <polyline points="10 9 9 9 8 9"/>
+        </svg>
+      </div>
+      <div class="wa-entry-text">
+        <div class="wa-entry-title">公文写作助手</div>
+        <div class="wa-entry-desc">粘贴或上传公文文本，智能检测格式、用语及常见错误</div>
+      </div>
+      <div class="wa-entry-arrow">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </div>
+    </div>
+
+    <!-- Writing Assistant Panel -->
+    <div class="writing-assistant-panel" id="writing-assistant-panel" style="display:none">
+      <div class="wa-panel-header">
+        <div class="wa-panel-title">公文写作助手</div>
+        <button class="wa-panel-close" onclick="toggleWritingAssistant()" title="关闭">✕</button>
+      </div>
+
+      <!-- Step 1: Input -->
+      <div class="wa-step" id="wa-step-input">
+        <div class="wa-form-group">
+          <label>公文类型</label>
+          <select id="wa-doc-type">
+            <option value="通知">通知</option>
+            <option value="报告">报告</option>
+            <option value="请示">请示</option>
+            <option value="函">函</option>
+            <option value="纪要">纪要</option>
+            <option value="批复">批复</option>
+            <option value="意见">意见</option>
+          </select>
+        </div>
+
+        <div class="wa-tabs">
+          <button class="wa-tab active" data-tab="paste" onclick="switchWaTab('paste')">粘贴文本</button>
+          <button class="wa-tab" data-tab="upload" onclick="switchWaTab('upload')">上传文件</button>
+        </div>
+
+        <div class="wa-tab-content active" id="wa-tab-paste">
+          <textarea id="wa-paste-text" placeholder="请在此粘贴公文文本..."></textarea>
+        </div>
+
+        <div class="wa-tab-content" id="wa-tab-upload">
+          <div class="wa-upload-area" id="wa-upload-area">
+            <input type="file" id="wa-file-input" accept=".pdf" style="display:none" onchange="handleWaFileSelect(event)">
+            <div class="wa-upload-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <p>点击或拖拽文件到此处上传</p>
+            <p class="wa-upload-hint">仅支持文字型 PDF</p>
+            <div class="wa-upload-filename" id="wa-upload-filename"></div>
+          </div>
+        </div>
+
+        <div class="wa-options">
+          <label class="wa-checkbox">
+            <input type="checkbox" id="wa-opt-format" checked>
+            <span>格式规范</span>
+          </label>
+          <label class="wa-checkbox">
+            <input type="checkbox" id="wa-opt-language" checked>
+            <span>用语规范</span>
+          </label>
+          <label class="wa-checkbox">
+            <input type="checkbox" id="wa-opt-error" checked>
+            <span>常见错误</span>
+          </label>
+        </div>
+
+        <button class="btn btn-primary" id="wa-submit-btn" onclick="submitWritingAssistant()">开始修改</button>
+      </div>
+
+      <!-- Step 2: Loading -->
+      <div class="wa-step" id="wa-step-loading" style="display:none">
+        <div class="thinking-state">
+          <div class="thinking-spinner"></div>
+          <p>正在根据规范规则和知识库进行智能修改...</p>
+        </div>
+      </div>
+
+      <!-- Step 3: Result -->
+      <div class="wa-step" id="wa-step-result" style="display:none">
+        <div class="wa-result-summary" id="wa-result-summary"></div>
+        <div class="wa-result-body">
+          <div class="wa-result-left">
+            <div class="wa-result-header">
+              <span>修改后文本</span>
+              <button class="btn btn-ghost btn-xs" onclick="copyWaResult()">复制</button>
+            </div>
+            <div class="wa-revised-text" id="wa-revised-text"></div>
+          </div>
+          <div class="wa-result-right">
+            <div class="wa-result-header">
+              <span>修改建议</span>
+            </div>
+            <div class="wa-changes-list" id="wa-changes-list"></div>
+          </div>
+        </div>
+        <div class="wa-result-actions">
+          <button class="btn btn-primary" id="wa-download-btn">导出 Word</button>
+          <button class="btn btn-ghost" onclick="resetWritingAssistant()">重新输入</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Catalog Section -->
     <div class="catalog-section" id="catalog-section" style="display:none">
       <h3>规范清单目录</h3>
@@ -76,11 +196,6 @@
             <p class="empty-sub">系统将自动检索规范数据库中相关的条款</p>
           </div>
         </div>
-        <div class="summary-panel" id="summary-panel" style="margin-top:16px">
-          <h3>AI 总结要点</h3>
-          <button class="summary-btn" id="summary-btn" style="display:none">AI 总结要点</button>
-          <div class="summary-content" id="summary-content"></div>
-        </div>
       </div>
 
       <div class="preview-panel" id="preview-panel" style="display:none">
@@ -99,6 +214,9 @@
           <div class="preview-annot-layer" id="preview-annot-layer">
             <img id="preview-image" class="preview-image" alt="PDF 页面预览">
           </div>
+        </div>
+        <div class="preview-text-container" id="preview-text-container" style="display:none">
+          <pre id="preview-text-content"></pre>
         </div>
         <div class="preview-footer">
           <span class="preview-footer-label">跳转到</span>

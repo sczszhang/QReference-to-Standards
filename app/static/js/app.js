@@ -33,6 +33,35 @@ const API = {
   search(query, top_k = 10, doc_id = null) {
     return this.request('POST', '/api/search', { query, top_k, doc_id });
   },
+  async searchAnswerStream(query, topK, onChunk, onDone, onError) {
+    try {
+      const resp = await fetch(`/api/search/answer?query=${encodeURIComponent(query)}&top_k=${topK}`, {
+        credentials: 'include'
+      });
+      if (!resp.ok) { onError?.(); return; }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          if (part.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(part.slice(6));
+              if (data.chunk) onChunk(data.chunk);
+            } catch (e) { /* skip malformed */ }
+          }
+        }
+      }
+      onDone?.();
+    } catch (e) {
+      onError?.();
+    }
+  },
   ask(query, clause_ids) {
     return this.request('POST', '/api/ask', { query, clause_ids });
   },
@@ -117,13 +146,30 @@ function renderMarkdown(text, docId) {
           return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
         }
       );
-      let html = marked.parse(withImages, { breaks: true });
+      const noStrikethrough = withImages.replace(/~/g, '&#126;');
+      let html = marked.parse(noStrikethrough, { breaks: true });
       html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
       html = html.replace(/<\/table>/g, '</table></div>');
       return html;
     } catch (e) { /* fall through to plain text */ }
   }
   return escapeHtml(text).replace(/\n/g, '<br>');
+}
+
+/**
+ * Render raw content_html (with HTML tables and figure:// references).
+ */
+function renderContentHtml(html, docId) {
+  // Handle ![figure](figure://ID) references
+  html = html.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
+    (match, alt, figId) => {
+      const label = alt || '图表';
+      return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
+    }
+  );
+  html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
+  html = html.replace(/<\/table>/g, '</table></div>');
+  return html;
 }
 
 function showToast(msg, type) {
@@ -152,26 +198,54 @@ async function initSearchPage() {
   const searchInput = document.getElementById('search-input');
   const searchBtn = document.getElementById('search-btn');
   const resultsContainer = document.getElementById('results');
-  const summaryBtn = document.getElementById('summary-btn');
-  const summaryContent = document.getElementById('summary-content');
-  const summaryPanel = document.getElementById('summary-panel');
-
   let lastResults = [];
 
   async function doSearch() {
     const query = searchInput.value.trim();
     if (!query) return;
-    resultsContainer.innerHTML = '<div class="empty-state"><p>搜索中...</p><p class="empty-sub">正在检索规范数据库</p></div>';
-    summaryContent.innerHTML = '';
-    summaryBtn.style.display = 'none';
+
+    searchBtn.disabled = true;
+    searchBtn.textContent = '搜索中...';
+    resultsContainer.innerHTML = '<div class="thinking-state"><div class="thinking-spinner"></div><p>正在思考中，请勿刷新...</p><p class="empty-sub">正在理解问题并检索规范条款</p></div>';
 
     try {
       const data = await API.search(query);
       lastResults = data.results;
-      renderResults(data, query);
-      summaryBtn.style.display = data.total > 0 ? 'block' : 'none';
+
+      let html = '';
+      if (data.total > 0) {
+        html += '<div class="ai-answer" id="ai-answer"><div class="thinking-spinner" style="width:20px;height:20px;display:inline-block;vertical-align:middle;margin-right:8px"></div><span>AI 正在生成回答...</span></div>';
+        html += clauseCardsHTML(data, query);
+      } else {
+        html = '<div class="empty-state"><div class="empty-icon"></div><p>未找到相关条款</p><p class="empty-sub">试试更换关键词搜索</p></div>';
+      }
+      resultsContainer.innerHTML = html;
+      postRenderResults(data, query);
+
+      // Phase 2: SSE 流式获取 LLM 回答
+      if (data.total > 0) {
+        let answerText = '';
+        const answerEl = document.getElementById('ai-answer');
+
+        await API.searchAnswerStream(query, data.total || 10,
+          (chunk) => {
+            answerText += chunk;
+            if (answerEl) {
+              answerEl.innerHTML = formatSummary(answerText);
+              if (query) highlightInDOM(answerEl, query);
+            }
+          },
+          () => {},
+          () => {
+            if (answerEl) answerEl.innerHTML = formatSummary(answerText) || '<p style="color:var(--text-muted)">AI 回答生成失败</p>';
+          }
+        );
+      }
     } catch (e) {
-      resultsContainer.innerHTML = '<div class="empty-state"><p>搜索出错，请重试</p></div>';
+      resultsContainer.innerHTML = '<div class="empty-state"><p>搜索出错，请重试</p><p class="empty-sub">' + escapeHtml(e.message) + '</p></div>';
+    } finally {
+      searchBtn.disabled = false;
+      searchBtn.textContent = '搜索';
     }
   }
 
@@ -180,15 +254,21 @@ async function initSearchPage() {
     const typeLabels = { table: '表格', figure: '图片', equation: '公式' };
     let html = '<div class="result-figures">';
     for (const fig of figures) {
+      if (fig.figure_type === 'table') continue; // 表格已由 content_html 渲染
       const label = typeLabels[fig.figure_type] || fig.figure_type || '图表';
+      const caption = fig.caption ? fig.caption : '';
       html += `<div class="result-figure-item result-figure-item--${fig.figure_type}">
         <span class="result-figure-badge">${escapeHtml(label)}</span>
-        <img src="/api/documents/${docId}/figure/${fig.id}" alt="${escapeHtml(fig.caption || label)}" loading="lazy" class="result-figure-thumb" onclick="this.classList.toggle('expanded')">
-        ${fig.caption ? `<span class="result-figure-caption">${escapeHtml(fig.caption)}</span>` : ''}
+        <img src="/api/documents/${docId}/figure/${fig.id}" alt="${escapeHtml(caption || label)}" loading="lazy" class="result-figure-thumb" onclick="this.classList.toggle('expanded')">
+        ${caption ? `<span class="result-figure-caption">${escapeHtml(caption)}</span>` : ''}
       </div>`;
     }
     html += '</div>';
     return html;
+  }
+
+  function isPdfFilename(filename) {
+    return (filename || '').toLowerCase().endsWith('.pdf');
   }
 
   function renderResults(data, query) {
@@ -196,15 +276,22 @@ async function initSearchPage() {
       resultsContainer.innerHTML = '<div class="empty-state"><div class="empty-icon"></div><p>未找到相关条款</p><p class="empty-sub">试试更换关键词搜索</p></div>';
       return;
     }
+    resultsContainer.innerHTML = clauseCardsHTML(data, query);
+    postRenderResults(data, query);
+  }
+
+  function clauseCardsHTML(data, query) {
     let html = '';
     html += `<div class="results-section-header fade-in">
-      <h3>搜索结果</h3>
+      <h3>参考来源</h3>
       <span class="results-count">共 ${data.total} 条</span>
     </div>`;
     for (let i = 0; i < data.results.length; i++) {
       const item = data.results[i];
       const source = [item.document.code, item.document.title].filter(Boolean).join(' ');
-      const bodyHtml = renderMarkdown(item.content, item.doc_id);
+      const bodyHtml = item.content_html
+        ? renderContentHtml(item.content_html, item.doc_id)
+        : renderMarkdown(item.content, item.doc_id);
       const staggerClass = 'fade-in stagger-' + Math.min(i + 1, 5);
       html += `
         <div class="result-card ${staggerClass}" data-result-index="${i}">
@@ -219,13 +306,15 @@ async function initSearchPage() {
           ${renderFigures(item.figures, item.doc_id)}
           <div class="result-meta">
             <span class="page-indicator">第 ${item.page_number || '-'} 页</span>
-            ${item.page_number && item.doc_id ? '<span class="preview-link">查看原图 →</span>' : ''}
+            ${item.page_number && item.doc_id ? (isPdfFilename(item.document.filename) ? '<span class="preview-link">查看原图 →</span>' : '<span class="preview-link">查看源文档 →</span>') : ''}
           </div>
         </div>
       `;
     }
-    resultsContainer.innerHTML = html;
+    return html;
+  }
 
+  function postRenderResults(data, query) {
     // ── Render LaTeX formulas with KaTeX ──
     if (typeof renderMathInElement !== 'undefined') {
       try {
@@ -252,7 +341,12 @@ async function initSearchPage() {
         const card = link.closest('.result-card');
         const item = lastResults[parseInt(card.dataset.resultIndex)];
         if (!item || !item.page_number) return;
-        openPreview(item.doc_id, `${item.document.code || ''} ${item.document.title}`.trim(), item.page_number);
+        const title = `${item.document.code || ''} ${item.document.title}`.trim();
+        if (isPdfFilename(item.document.filename)) {
+          openPreview(item.doc_id, title, item.page_number);
+        } else {
+          openTextPreview(item.doc_id, title);
+        }
       });
     });
 
@@ -280,7 +374,12 @@ async function initSearchPage() {
         if (e.target.closest('.preview-link') || e.target.closest('.feedback-link')) return;
         const item = lastResults[index];
         if (!item || !item.page_number) return;
-        openPreview(item.doc_id, `${item.document.code || ''} ${item.document.title}`.trim(), item.page_number);
+        const title = `${item.document.code || ''} ${item.document.title}`.trim();
+        if (isPdfFilename(item.document.filename)) {
+          openPreview(item.doc_id, title, item.page_number);
+        } else {
+          openTextPreview(item.doc_id, title);
+        }
       });
     });
   }
@@ -349,9 +448,36 @@ async function initSearchPage() {
   const previewNext = document.getElementById('preview-next');
   const previewClose = document.getElementById('preview-close');
   const previewGoBtn = document.getElementById('preview-go-btn');
+  const previewTextContainer = document.getElementById('preview-text-container');
+  const previewTextContent = document.getElementById('preview-text-content');
+  const previewFooter = document.querySelector('.preview-footer');
   const resultsLayout = document.getElementById('results-layout');
 
   let previewState = null;
+
+  async function openTextPreview(docId, docTitle) {
+    previewState = { docId, docTitle, isText: true };
+    previewDocTitle.textContent = docTitle;
+    previewPageInfo.textContent = '源文档预览';
+
+    // 切换到文本模式
+    document.getElementById('preview-image-container').style.display = 'none';
+    previewTextContainer.style.display = 'flex';
+    previewFooter.style.display = 'none';
+    previewPrev.style.display = 'none';
+    previewNext.style.display = 'none';
+
+    previewTextContent.textContent = '加载中...';
+    resultsLayout.classList.add('preview-active');
+    previewPanel.style.display = 'flex';
+
+    try {
+      const mdData = await API.get(`/api/documents/${docId}/standards-md`);
+      previewTextContent.textContent = mdData.content_md || '(无内容)';
+    } catch (e) {
+      previewTextContent.textContent = '加载失败: ' + (e.message || '未知错误');
+    }
+  }
 
   async function openPreview(docId, docTitle, pageNum) {
     let totalPages = 1;
@@ -389,6 +515,13 @@ async function initSearchPage() {
     resultsLayout.classList.remove('preview-active');
     previewState = null;
     previewImage.src = '';
+
+    // Restore image mode defaults for next open
+    document.getElementById('preview-image-container').style.display = '';
+    previewTextContainer.style.display = 'none';
+    previewFooter.style.display = '';
+    previewPrev.style.display = '';
+    previewNext.style.display = '';
   }
 
   previewPrev.addEventListener('click', () => {
@@ -704,65 +837,14 @@ async function initSearchPage() {
   searchBtn.addEventListener('click', doSearch);
   searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 
-  // AI Summary
-  summaryBtn.addEventListener('click', async () => {
-    const clauseIds = lastResults.map(r => r.clause_id);
-    const query = searchInput.value.trim();
-    summaryContent.innerHTML = '<p class="summary-loading">正在生成总结...</p>';
-    summaryBtn.disabled = true;
-    summaryBtn.classList.add('loading');
-
-    try {
-      const resp = await API.ask(query, clauseIds);
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let text = '';
-
-      const processSSE = async () => {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = decoder.decode(value, { stream: true });
-          const lines = chunk.split('\n');
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              try {
-                const data = JSON.parse(line.slice(6));
-                if (data.choices && data.choices[0].delta.content) {
-                  text += data.choices[0].delta.content;
-                  summaryContent.innerHTML = formatSummary(text);
-                }
-              } catch (e) { /* skip non-JSON lines */ }
-            }
-          }
-        }
-        summaryContent.innerHTML = formatSummary(text);
-        summaryBtn.disabled = false;
-        summaryBtn.classList.remove('loading');
-        summaryBtn.textContent = '刷新总结';
-      };
-      processSSE().catch(() => {
-        summaryContent.innerHTML = '<p class="summary-error">总结生成出错</p>';
-        summaryBtn.disabled = false;
-        summaryBtn.classList.remove('loading');
-        summaryBtn.textContent = 'AI 总结要点';
-      });
-    } catch (e) {
-      summaryContent.innerHTML = '<p class="summary-error">总结生成出错</p>';
-      summaryBtn.disabled = false;
-      summaryBtn.classList.remove('loading');
-      summaryBtn.textContent = 'AI 总结要点';
-    }
-  });
 
   function formatSummary(text) {
-    let html = escapeHtml(text);
-    html = html.replace(/^(\d+[\.\、])/gm, '<li>$1');
-    html = html.replace(/\n/g, '<br>');
-    if (html.includes('<li>')) {
-      html = '<ul>' + html.replace(/<br>/g, '') + '</ul>';
+    if (typeof marked !== 'undefined') {
+      try {
+        return marked.parse(text, { breaks: true, gfm: true });
+      } catch (e) { /* fall through */ }
     }
-    return html;
+    return '<pre style="white-space:pre-wrap;font-family:inherit">' + escapeHtml(text) + '</pre>';
   }
 
   // ── Catalog ──
@@ -924,6 +1006,7 @@ async function initAdminPage() {
       docTable.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--danger);padding:32px">加载失败</td></tr>';
     }
   }
+  window.loadDocuments = loadDocuments;
 
   function renderDocumentRows(docs) {
     if (docs.length === 0) {
@@ -955,12 +1038,6 @@ async function initAdminPage() {
     const statusMap = { pending: '待处理', processing: '处理中', done: '已完成', failed: '失败' };
     const label = statusMap[doc.status] || doc.status;
 
-    if (doc.status === 'done') {
-      return `<span class="status-badge status-done">${doc.page_count} 页</span>`;
-    }
-    if (doc.status === 'failed') {
-      return `<span class="status-badge status-failed">失败</span>`;
-    }
     if (doc.status === 'processing') {
       const total = doc.pages_total || 1;
       const processed = doc.pages_processed || 0;
@@ -975,6 +1052,21 @@ async function initAdminPage() {
         </div>
       `;
     }
+    if (doc.status === 'failed') {
+      return `<span class="status-badge status-failed">失败</span>`;
+    }
+    if (doc.status === 'done') {
+      if (doc.md_status === 'structuring') {
+        return `<span class="status-badge status-processing">结构化中...</span>`;
+      }
+      if (doc.md_status === 'failed') {
+        return `<span class="status-badge status-failed">结构化失败</span>`;
+      }
+      if (doc.md_status === 'done' || doc.md_status === 'reviewed') {
+        return `<span class="status-badge status-done">${doc.page_count} 页</span>`;
+      }
+      return `<span class="status-badge status-done">${doc.page_count} 页 · 待结构化</span>`;
+    }
     return `<span class="status-badge status-pending">${label}</span>`;
   }
 
@@ -982,7 +1074,9 @@ async function initAdminPage() {
     const rows = docTable.querySelectorAll('tr');
     let hasProcessing = false;
     for (const row of rows) {
-      if (row.textContent.includes('处理中')) { hasProcessing = true; break; }
+      if (row.textContent.includes('处理中') || row.textContent.includes('结构化中')) {
+        hasProcessing = true; break;
+      }
     }
     if (hasProcessing) loadDocuments();
   }, 3000);
@@ -1065,7 +1159,7 @@ async function initAdminPage() {
       uploadForm.querySelector('input[name="code"]').placeholder = '如：GB/T 7929-2017';
       if (docTypeSelect) docTypeSelect.value = '规范';
       loadDocuments();
-      showToast('上传成功，后台正在处理 OCR', 'success');
+      showToast('上传成功，后台正在处理', 'success');
     } catch (e) {
       showToast('上传失败：' + e.message, 'error');
     } finally {
@@ -1080,59 +1174,61 @@ async function initAdminPage() {
   const batchResults = document.getElementById('batch-results');
   const batchBtn = document.getElementById('batch-upload-btn');
 
-  batchArea.addEventListener('click', () => batchInput.click());
+  if (batchArea && batchInput && batchResults && batchBtn) {
+    batchArea.addEventListener('click', () => batchInput.click());
 
-  batchArea.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    batchArea.classList.add('dragover');
-  });
-  batchArea.addEventListener('dragleave', () => {
-    batchArea.classList.remove('dragover');
-  });
-  batchArea.addEventListener('drop', (e) => {
-    e.preventDefault();
-    batchArea.classList.remove('dragover');
-    batchInput.files = e.dataTransfer.files;
-    showSelectedFiles();
-  });
+    batchArea.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      batchArea.classList.add('dragover');
+    });
+    batchArea.addEventListener('dragleave', () => {
+      batchArea.classList.remove('dragover');
+    });
+    batchArea.addEventListener('drop', (e) => {
+      e.preventDefault();
+      batchArea.classList.remove('dragover');
+      batchInput.files = e.dataTransfer.files;
+      showSelectedFiles();
+    });
 
-  batchInput.addEventListener('change', showSelectedFiles);
+    batchInput.addEventListener('change', showSelectedFiles);
 
-  function showSelectedFiles() {
-    const files = batchInput.files;
-    if (files.length === 0) { batchBtn.style.display = 'none'; batchResults.innerHTML = ''; return; }
-    let html = '<p style="font-weight:500;color:var(--text-primary);margin-bottom:10px">已选择 ' + files.length + ' 个文件：</p>';
-    for (const f of files) {
-      html += `<div class="result-item success">${escapeHtml(f.name)}</div>`;
-    }
-    batchResults.innerHTML = html;
-    batchBtn.style.display = 'inline-flex';
-  }
-
-  batchBtn.addEventListener('click', async () => {
-    const files = batchInput.files;
-    if (files.length === 0) return;
-    batchBtn.disabled = true;
-    batchBtn.textContent = '上传中...';
-    batchResults.innerHTML = '';
-    try {
-      const result = await API.uploadBatch(Array.from(files));
-      let html = '<p style="font-weight:500;color:var(--text-primary);margin-bottom:10px">上传结果：</p>';
-      for (const r of result.results) {
-        const cls = r.status === 'uploaded' ? 'success' : r.status === 'skipped' ? 'skipped' : 'error';
-        html += `<div class="result-item ${cls}">${escapeHtml(r.filename)}: ${r.detail || r.status}</div>`;
+    function showSelectedFiles() {
+      const files = batchInput.files;
+      if (files.length === 0) { batchBtn.style.display = 'none'; batchResults.innerHTML = ''; return; }
+      let html = '<p style="font-weight:500;color:var(--text-primary);margin-bottom:10px">已选择 ' + files.length + ' 个文件：</p>';
+      for (const f of files) {
+        html += `<div class="result-item success">${escapeHtml(f.name)}</div>`;
       }
       batchResults.innerHTML = html;
-      batchInput.value = '';
-      batchBtn.style.display = 'none';
-      loadDocuments();
-    } catch (e) {
-      batchResults.innerHTML = `<div class="result-item error">批量上传失败: ${escapeHtml(e.message)}</div>`;
-    } finally {
-      batchBtn.disabled = false;
-      batchBtn.textContent = '开始上传';
+      batchBtn.style.display = 'inline-flex';
     }
-  });
+
+    batchBtn.addEventListener('click', async () => {
+      const files = batchInput.files;
+      if (files.length === 0) return;
+      batchBtn.disabled = true;
+      batchBtn.textContent = '上传中...';
+      batchResults.innerHTML = '';
+      try {
+        const result = await API.uploadBatch(Array.from(files));
+        let html = '<p style="font-weight:500;color:var(--text-primary);margin-bottom:10px">上传结果：</p>';
+        for (const r of result.results) {
+          const cls = r.status === 'uploaded' ? 'success' : r.status === 'skipped' ? 'skipped' : 'error';
+          html += `<div class="result-item ${cls}">${escapeHtml(r.filename)}: ${r.detail || r.status}</div>`;
+        }
+        batchResults.innerHTML = html;
+        batchInput.value = '';
+        batchBtn.style.display = 'none';
+        loadDocuments();
+      } catch (e) {
+        batchResults.innerHTML = `<div class="result-item error">批量上传失败: ${escapeHtml(e.message)}</div>`;
+      } finally {
+        batchBtn.disabled = false;
+        batchBtn.textContent = '开始上传';
+      }
+    });
+  }
 
   // ── User Management ──
   const userTable = document.getElementById('user-table-body');
@@ -1355,610 +1451,698 @@ async function initAdminPage() {
   loadDocuments();
   loadUsers();
   loadFeedbacks();
-  initReviewModule();
   initMdReviewModule();
 }
 
-// ── Clause Review ──
+// ── Markdown 对照阅读器 ──
+//
+// 左：page_images/{doc_id}/{N}.jpg；右：standards/{code}/{code}.md。
+// md 中的 `<!-- page=N -->` 注释作为页码锚点：右侧滚动到哪个锚点 → 左侧切到那一页；左侧翻页 → 右侧滚到对应锚点。
+// 1 分钟空闲自动保存；手动「保存」立即写盘；「重建索引」手动触发本地章节拆分 + 向量重建。
 
-let reviewState = { docId: null, clauses: [], currentIndex: 0, zoomLevel: 1 };
-
-function initReviewModule() {
-  const docSelect = document.getElementById('review-doc-select');
-  const pageFilter = document.getElementById('review-page-filter');
-  const statusFilter = document.getElementById('review-status-filter');
-  const saveBtn = document.getElementById('review-save-btn');
-  const prevBtn = document.getElementById('review-prev-btn');
-  const nextBtn = document.getElementById('review-next-btn');
-
-  if (!docSelect) return;  // not on admin page
-
-  docSelect.addEventListener('change', e => {
-    if (e.target.value) openReviewDocument(parseInt(e.target.value));
-  });
-
-  pageFilter.addEventListener('change', e => {
-    const pg = parseInt(e.target.value);
-    if (pg && reviewState.clauses.length) {
-      const idx = reviewState.clauses.findIndex(c => c.page_number >= pg);
-      if (idx >= 0) loadReviewClause(idx);
-    }
-  });
-
-  statusFilter.addEventListener('change', e => {
-    if (reviewState.docId) {
-      API.get(`/api/documents/${reviewState.docId}/clauses?limit=500&status=${e.target.value}`)
-        .then(data => {
-          reviewState.clauses = data.items;
-          reviewState.currentIndex = 0;
-          renderClauseList();
-          if (data.items.length) loadReviewClause(0);
-        }).catch(err => console.error('filter clauses:', err));
-    }
-  });
-
-  saveBtn.addEventListener('click', saveReviewClause);
-  prevBtn.addEventListener('click', () => reviewNav(-1));
-  nextBtn.addEventListener('click', () => reviewNav(1));
-  document.getElementById('review-delete-btn').addEventListener('click', async () => {
-    const c = reviewState.clauses[reviewState.currentIndex];
-    if (!c || !confirm(`确认删除条款 #${c.id}（第${c.page_number}页）？\\n此操作不可撤销。`)) return;
-    try {
-      await API.request('DELETE', `/api/documents/clauses/${c.id}`);
-      reviewState.clauses.splice(reviewState.currentIndex, 1);
-      if (reviewState.clauses.length === 0) {
-        document.getElementById('review-form-panel').innerHTML = '<p style=\"padding:32px;text-align:center;color:var(--text-muted)\">所有条款已删除</p>';
-        return;
-      }
-      const newIdx = Math.min(reviewState.currentIndex, reviewState.clauses.length - 1);
-      await openReviewDocument(reviewState.docId);
-      loadReviewClause(newIdx);
-      showToast('已删除', 'success');
-    } catch (e) {
-      showToast('删除失败: ' + (e.message || '未知错误'), 'error');
-    }
-  });
-  document.getElementById('review-edit-toggle').addEventListener('click', () => {
-    const display = document.getElementById('review-content-display');
-    const edit = document.getElementById('review-content-edit');
-    const btn = document.getElementById('review-edit-toggle');
-    if (edit.style.display === 'none') {
-      display.style.display = 'none';
-      edit.style.display = 'block';
-      btn.textContent = '预览';
-    } else {
-      // Update rendered preview before switching back
-      display.innerHTML = renderReviewContent(edit.value, reviewState.docId);
-      display.style.display = 'block';
-      edit.style.display = 'none';
-      btn.textContent = '编辑正文';
-    }
-  });
-  document.getElementById('review-zoom-in').addEventListener('click', () => reviewZoom(0.25));
-  document.getElementById('review-zoom-out').addEventListener('click', () => reviewZoom(-0.25));
-  document.getElementById('review-zoom-reset').addEventListener('click', () => { reviewState.zoomLevel = 1; document.getElementById('review-page-image').style.transform = 'scale(1)'; });
-
-  document.addEventListener('keydown', e => {
-    const tab = document.getElementById('tab-review');
-    if (!tab || !tab.classList.contains('active')) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); saveReviewClause(); }
-    if (e.key === 'ArrowLeft' && !e.target.closest('input,textarea')) reviewNav(-1);
-    if (e.key === 'ArrowRight' && !e.target.closest('input,textarea')) reviewNav(1);
-  });
-
-  document.getElementById('review-insert-figure')?.addEventListener('click', () => {
-    if (reviewState.docId) openFigureBrowser(reviewState.docId, 'review-content-edit');
-    else showToast('请先选择规范', 'error');
-  });
-
-  document.querySelector('[data-tab="review"]')?.addEventListener('click', loadReviewDocs);
-}
-
-async function loadReviewDocs() {
-  try {
-    const data = await API.get('/api/documents');
-    const sel = document.getElementById('review-doc-select');
-    sel.innerHTML = '<option value="">请选择规范...</option>';
-    for (const doc of data.documents || []) {
-      if (doc.status === 'done') {
-        sel.innerHTML += `<option value="${doc.id}">${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
-      }
-    }
-  } catch (e) {
-    console.error('loadReviewDocs:', e);
-  }
-}
-
-async function openReviewDocument(docId) {
-  reviewState.docId = docId;
-  reviewState.currentIndex = 0;
-  reviewState.zoomLevel = 1;
-
-  try {
-    const data = await API.get(`/api/documents/${docId}/clauses?limit=500`);
-    reviewState.clauses = data.items;
-  } catch (e) {
-    console.error('load clauses:', e);
-    return;
-  }
-
-  try {
-    const stats = await API.get(`/api/documents/${docId}/clauses/stats`);
-    document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
-  } catch (e) { /* ignore */ }
-
-  renderClauseList();
-  if (reviewState.clauses.length) loadReviewClause(0);
-}
-
-function renderClauseList() {
-  const container = document.getElementById('review-clause-list');
-  let html = '';
-  for (let i = 0; i < reviewState.clauses.length; i++) {
-    const c = reviewState.clauses[i];
-    const cls = ['review-clause-item',
-      i === reviewState.currentIndex ? 'current' : '',
-      c.is_corrected ? 'corrected' : ''].filter(Boolean).join(' ');
-    html += `<div class="${cls}" data-index="${i}" title="pg${c.page_number} ${c.clause_number || '无编号'}">${i + 1}</div>`;
-  }
-  container.innerHTML = html;
-  container.querySelectorAll('.review-clause-item').forEach(el => {
-    el.addEventListener('click', () => loadReviewClause(parseInt(el.dataset.index)));
-  });
-}
-
-function loadReviewClause(index) {
-  reviewState.currentIndex = index;
-  const c = reviewState.clauses[index];
-  if (!c) return;
-
-  const img = document.getElementById('review-page-image');
-  img.src = `/api/documents/${reviewState.docId}/page/${c.page_number}?t=${Date.now()}`;
-  img.style.transform = `scale(${reviewState.zoomLevel})`;
-
-  document.getElementById('review-clause-label').textContent = `条款 #${c.id}`;
-  document.getElementById('review-clause-number').value = c.clause_number || '';
-  document.getElementById('review-clause-title').value = c.clause_title || '';
-  // Rendered content display
-  document.getElementById('review-content-display').innerHTML = renderReviewContent(c.content, c.doc_id || reviewState.docId);
-  document.getElementById('review-content-edit').value = c.content || '';
-  document.getElementById('review-content-edit').style.display = 'none';
-  document.getElementById('review-content-display').style.display = 'block';
-  document.getElementById('review-edit-toggle').textContent = '编辑正文';
-  document.getElementById('review-clause-type').value = c.clause_type || 'normal';
-  document.getElementById('review-page-number').value = c.page_number || '';
-  document.getElementById('review-keywords').value = c.keywords || '';
-  document.getElementById('review-chapter-title').value = c.chapter_title || '';
-  document.getElementById('review-corrected-badge').style.display = c.is_corrected ? 'inline' : 'none';
-  const pg = c.page_number || '?';
-  document.getElementById('review-progress').textContent = `第 ${index + 1} / ${reviewState.clauses.length} 条（第 ${pg} 页）`;
-  document.getElementById('review-prev-btn').disabled = index === 0;
-  document.getElementById('review-next-btn').disabled = index >= reviewState.clauses.length - 1;
-
-  renderClauseList();
-}
-
-function renderReviewContent(content, docId) {
-  if (!content) return '<span style=\"color:var(--text-muted)\">（无内容）</span>';
-  // Use the same renderMarkdown as search results
-  if (typeof renderMarkdown === 'function') {
-    return renderMarkdown(content, docId);
-  }
-  return escapeHtml(content).replace(/\n/g, '<br>');
-}
-
-async function saveReviewClause() {
-  const c = reviewState.clauses[reviewState.currentIndex];
-  if (!c) return;
-
-  const body = {
-    clause_number: document.getElementById('review-clause-number').value,
-    clause_title: document.getElementById('review-clause-title').value,
-    content: document.getElementById('review-content-edit').value,
-    clause_type: document.getElementById('review-clause-type').value,
-    page_number: parseInt(document.getElementById('review-page-number').value) || c.page_number,
-    keywords: document.getElementById('review-keywords').value,
-    chapter_title: document.getElementById('review-chapter-title').value,
-    is_corrected: true,
-  };
-
-  try {
-    await API.put(`/api/documents/clauses/${c.id}`, body);
-    c.is_corrected = true;
-    Object.assign(c, body);
-    loadReviewClause(reviewState.currentIndex);
-    showToast('保存成功', 'success');
-    try {
-      const stats = await API.get(`/api/documents/${reviewState.docId}/clauses/stats`);
-      document.getElementById('review-stats').textContent = `共 ${stats.total} 条，已审核 ${stats.corrected} 条`;
-    } catch (e) { /* ignore */ }
-    if (reviewState.currentIndex < reviewState.clauses.length - 1) {
-      setTimeout(() => loadReviewClause(reviewState.currentIndex + 1), 300);
-    }
-  } catch (e) {
-    showToast('保存失败: ' + (e.message || '未知错误'), 'error');
-  }
-}
-
-function reviewNav(direction) {
-  const newIdx = reviewState.currentIndex + direction;
-  if (newIdx >= 0 && newIdx < reviewState.clauses.length) loadReviewClause(newIdx);
-}
-
-function reviewZoom(factor) {
-  reviewState.zoomLevel = Math.max(0.5, Math.min(3, reviewState.zoomLevel + factor));
-  document.getElementById('review-page-image').style.transform = `scale(${reviewState.zoomLevel})`;
-}
-
-// ── Markdown Review (Chapter-based) ──
-
-let mdReviewState = {
-    docId: null,
-    pages: [],          // [{content: string, checked: boolean}] — per-page markdown
-    currentPage: 1,     // 1-based index into pages[]
-    docPageCount: 0,    // actual PDF page count from document API
-    isDirty: false,
+const mdReviewState = {
+  docId: null,
+  pageCount: 0,
+  currentPage: 1,
+  anchors: [],         // [{ page: N, offset: charIndex }]
+  suppressSync: false, // 联动时避免互相触发
+  dirty: false,
+  saving: false,
+  idleTimer: null,
+  isTextDoc: false,    // true = 纯文本文档（非 PDF），左边显示文本而非图片
 };
 
 function initMdReviewModule() {
-    const docSelect = document.getElementById('mdreview-doc-select');
-    if (!docSelect) return;
+  const docSelect = document.getElementById('mdreview-doc-select');
+  if (!docSelect) return;
 
-    docSelect.addEventListener('change', e => {
-        if (e.target.value) openMdReviewDocument(parseInt(e.target.value));
-    });
+  docSelect.addEventListener('change', e => {
+    if (e.target.value) openMdReviewDocument(parseInt(e.target.value));
+  });
 
-    document.getElementById('mdreview-page-prev').addEventListener('click', () => mdReviewPageNav(-1));
-    document.getElementById('mdreview-page-next').addEventListener('click', () => mdReviewPageNav(1));
-    document.getElementById('mdreview-save-pages').addEventListener('click', saveAllPages);
-    document.getElementById('mdreview-complete').addEventListener('click', completeMdReview);
+  document.getElementById('mdreview-page-prev').addEventListener('click', () => mdReviewPageNav(-1));
+  document.getElementById('mdreview-page-next').addEventListener('click', () => mdReviewPageNav(1));
+  document.getElementById('mdreview-save').addEventListener('click', () => saveMdReview());
+  document.getElementById('mdreview-rebuild').addEventListener('click', rebuildMdReviewIndex);
 
-    // Markdown toolbar buttons
-    document.getElementById('mdreview-insert-h2').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '\n## ', ''));
-    document.getElementById('mdreview-insert-h3').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '\n### ', ''));
-    document.getElementById('mdreview-insert-bold').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '**', '粗体', '**'));
-    document.getElementById('mdreview-insert-italic').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '*', '斜体', '*'));
-    document.getElementById('mdreview-insert-ul').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '\n- ', ''));
-    document.getElementById('mdreview-insert-ol').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '\n1. ', ''));
-    document.getElementById('mdreview-insert-table').addEventListener('click', () => insertAtCursor('mdreview-page-editor', '', '\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n|  |  |  |\n'));
-    document.getElementById('mdreview-insert-figure').addEventListener('click', () => {
-        if (mdReviewState.docId) openFigureBrowser(mdReviewState.docId, 'mdreview-page-editor');
-        else showToast('请先选择规范', 'error');
-    });
+  document.getElementById('mdreview-insert-h2').addEventListener('click', () => mdInsert('\n## ', ''));
+  document.getElementById('mdreview-insert-h3').addEventListener('click', () => mdInsert('\n### ', ''));
+  document.getElementById('mdreview-insert-bold').addEventListener('click', () => mdInsert('**', '粗体', '**'));
+  document.getElementById('mdreview-insert-italic').addEventListener('click', () => mdInsert('*', '斜体', '*'));
+  document.getElementById('mdreview-insert-ul').addEventListener('click', () => mdInsert('\n- ', ''));
+  document.getElementById('mdreview-insert-ol').addEventListener('click', () => mdInsert('\n1. ', ''));
+  document.getElementById('mdreview-insert-table').addEventListener('click', () => openTableEditor('mdreview-editor'));
+  document.getElementById('mdreview-insert-figure').addEventListener('click', () => {
+    if (!mdReviewState.docId) { showToast('请先选择规范', 'error'); return; }
+    openFigureBrowser(mdReviewState.docId, 'mdreview-editor');
+  });
 
-    // "已审核" checkbox
-    document.getElementById('mdreview-page-checked').addEventListener('change', () => {
-        const page = mdReviewState.pages[mdReviewState.currentPage - 1];
-        if (page) {
-            page.checked = document.getElementById('mdreview-page-checked').checked;
-            markDirty();
-            if (mdReviewState.docId) updateMdReviewStatus(mdReviewState.docId);
-        }
-    });
+  const editor = document.getElementById('mdreview-editor');
+  editor.addEventListener('input', () => {
+    mdReviewState.dirty = true;
+    updateMdReviewHints();
+    resetIdleTimer();
+    rebuildAnchors();
+    renderPreview();
+  });
+  editor.addEventListener('scroll', () => onContentScroll(editor));
 
-    // Editor change tracking
-    document.getElementById('mdreview-page-editor').addEventListener('input', () => {
-        markDirty();
-    });
+  const preview = document.getElementById('mdreview-preview');
+  preview.addEventListener('scroll', () => onContentScroll(preview));
 
-    // Load docs when tab is shown
-    document.querySelector('[data-tab="mdreview"]')?.addEventListener('click', loadMdReviewDocs);
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  wrapper.addEventListener('scroll', onImageStripScroll);
 
-    // Keyboard: Ctrl+S saves all
-    document.addEventListener('keydown', e => {
-        const tab = document.getElementById('tab-mdreview');
-        if (!tab || !tab.classList.contains('active')) return;
-        if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-            e.preventDefault();
-            saveAllPages();
-        }
-    });
+  document.querySelector('[data-tab="mdreview"]')?.addEventListener('click', loadMdReviewDocs);
 
-    // Click-to-zoom on the page image
-    const img = document.getElementById('mdreview-page-image');
-    let spaceHeld = false;
-    let isDragging = false;
-    let dragStart = { x: 0, y: 0, scrollLeft: 0, scrollTop: 0 };
-    const wrapper = document.getElementById('mdreview-image-wrapper');
+  document.addEventListener('keydown', e => {
+    const tab = document.getElementById('tab-mdreview');
+    if (!tab || !tab.classList.contains('active')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+      e.preventDefault();
+      saveMdReview();
+    }
+  });
 
-    img.addEventListener('click', function () {
-        if (spaceHeld) return;
-        this.classList.toggle('zoomed');
-    });
-
-    // Spacebar + drag to pan when zoomed
-    document.addEventListener('keydown', e => {
-        if (e.code === 'Space' && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
-            const tab = document.getElementById('tab-mdreview');
-            if (!tab || !tab.classList.contains('active')) return;
-            e.preventDefault();
-            spaceHeld = true;
-            wrapper.style.cursor = 'grab';
-            img.style.cursor = 'grab';
-        }
-    });
-    document.addEventListener('keyup', e => {
-        if (e.code === 'Space') {
-            spaceHeld = false;
-            isDragging = false;
-            wrapper.style.cursor = '';
-            img.style.cursor = img.classList.contains('zoomed') ? 'zoom-out' : 'zoom-in';
-        }
-    });
-
-    wrapper.addEventListener('mousedown', e => {
-        if (e.button !== 0) return;
-        if (spaceHeld || img.classList.contains('zoomed')) {
-            isDragging = true;
-            dragStart = {
-                x: e.clientX,
-                y: e.clientY,
-                scrollLeft: wrapper.scrollLeft,
-                scrollTop: wrapper.scrollTop,
-            };
-            wrapper.style.cursor = 'grabbing';
-            img.style.cursor = 'grabbing';
-            wrapper.style.userSelect = 'none';
-        }
-    });
-    document.addEventListener('mousemove', e => {
-        if (!isDragging) return;
-        e.preventDefault();
-        cancelAnimationFrame(wrapper._scrollRaf);
-        wrapper._scrollRaf = requestAnimationFrame(() => {
-            wrapper.scrollLeft = dragStart.scrollLeft - (e.clientX - dragStart.x);
-            wrapper.scrollTop = dragStart.scrollTop - (e.clientY - dragStart.y);
-        });
-    });
-    document.addEventListener('mouseup', () => {
-        if (!isDragging) return;
-        isDragging = false;
-        wrapper.style.userSelect = '';
-        if (spaceHeld) {
-            wrapper.style.cursor = 'grab';
-            img.style.cursor = 'grab';
-        } else {
-            wrapper.style.cursor = '';
-            img.style.cursor = img.classList.contains('zoomed') ? 'zoom-out' : 'zoom-in';
-        }
-    });
+  window.addEventListener('beforeunload', e => {
+    if (mdReviewState.dirty) {
+      e.preventDefault();
+      e.returnValue = '有未保存的修改';
+    }
+  });
 }
 
 async function loadMdReviewDocs() {
-    try {
-        const data = await API.get('/api/documents');
-        const sel = document.getElementById('mdreview-doc-select');
-        sel.innerHTML = '<option value="">请选择待审核规范...</option>';
-        for (const doc of data.documents || []) {
-            if (doc.status === 'done') {
-                sel.innerHTML += `<option value="${doc.id}" ${doc.id === mdReviewState.docId ? 'selected' : ''}>${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
-            }
-        }
-        if (mdReviewState.docId) updateMdReviewStatus(mdReviewState.docId);
-    } catch (e) {
-        console.error('loadMdReviewDocs:', e);
+  try {
+    const data = await API.get('/api/documents');
+    const sel = document.getElementById('mdreview-doc-select');
+    const current = mdReviewState.docId;
+    sel.innerHTML = '<option value="">请选择规范...</option>';
+    for (const doc of data.documents || []) {
+      if (doc.status === 'done') {
+        const selected = doc.id === current ? 'selected' : '';
+        sel.innerHTML += `<option value="${doc.id}" ${selected}>${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
+      }
     }
+  } catch (e) {
+    console.error('loadMdReviewDocs:', e);
+  }
 }
-
-async function updateMdReviewStatus(docId) {
-    try {
-        const doc = await API.get(`/api/documents/${docId}`);
-        const el = document.getElementById('mdreview-status');
-        const m = { pending: '待审核', reviewed: '已审核(待结构化)', done: '已完成' };
-        // Use local checked count when pages are loaded, otherwise fall back to DB value
-        const reviewed = mdReviewState.pages.length > 0
-            ? mdReviewState.pages.filter(p => p.checked).length
-            : (doc.pages_reviewed || 0);
-        const total = doc.page_count || (doc.pages_md ? JSON.parse(doc.pages_md).length : 0);
-        el.textContent = `状态: ${m[doc.md_status] || doc.md_status || '-'}  |  已审核 ${reviewed}/${total} 页`;
-    } catch { /* ignore */ }
-}
-
-
-
-function parseContentMdPages(contentMd) {
-    const pageRegex = /<!-- page=(\d+) -->/g;
-    const pages = [];
-    let match = pageRegex.exec(contentMd);
-
-    if (match && match.index > 0) {
-        const beforeFirstMarker = contentMd.substring(0, match.index).trim();
-        if (beforeFirstMarker) {
-            pages.push({ content: beforeFirstMarker, checked: false });
-        }
-    }
-
-    if (!match) return [{ content: contentMd.trim(), checked: false }];
-
-    let prevMatch = match;
-    let nextMatch;
-    while ((nextMatch = pageRegex.exec(contentMd)) !== null) {
-        const raw = contentMd.substring(prevMatch.index + prevMatch[0].length, nextMatch.index).trim();
-        const clean = raw.replace(/\n*---\s*$/, '');
-        if (clean) {
-            pages.push({ content: clean, checked: false });
-        }
-        prevMatch = nextMatch;
-    }
-    const last = contentMd.substring(prevMatch.index + prevMatch[0].length).trim();
-    if (last) {
-        pages.push({ content: last, checked: false });
-    }
-    return pages;
-}
-
-// ── Open document ──
 
 async function openMdReviewDocument(docId) {
-    if (mdReviewState.docId && mdReviewState.docId !== docId) {
-        saveCurrentPageToState();
+  if (mdReviewState.dirty) {
+    if (!confirm('当前文档有未保存的修改，切换后将丢失。继续吗？')) {
+      document.getElementById('mdreview-doc-select').value = mdReviewState.docId || '';
+      return;
+    }
+  }
+
+  clearIdleTimer();
+  mdReviewState.docId = docId;
+  mdReviewState.currentPage = 1;
+  mdReviewState.dirty = false;
+  updateMdReviewHints();
+
+  try {
+    const [doc, mdData] = await Promise.all([
+      API.get(`/api/documents/${docId}`),
+      API.get(`/api/documents/${docId}/standards-md`),
+    ]);
+    mdReviewState.pageCount = doc.page_count || 0;
+    mdReviewState.isTextDoc = !((doc.filename || '').toLowerCase().endsWith('.pdf'));
+    const content = mdData.content_md || '';
+
+    const editor = document.getElementById('mdreview-editor');
+    editor.value = content;
+    rebuildAnchors();
+    renderPreview();
+
+    document.getElementById('mdreview-main').style.display = 'flex';
+    document.getElementById('mdreview-status').textContent =
+      `${mdReviewState.pageCount} 页 · md ${content.length} 字符 · ${mdReviewState.anchors.length} 个页码锚点`;
+
+    if (mdReviewState.anchors.length === 0 && mdReviewState.pageCount > 0) {
+      showToast('该文档 md 中没有 <!-- page=N --> 锚点，左右滚动联动不可用（仍可正常编辑和翻页）', 'info');
     }
 
-    mdReviewState.docId = docId;
-    mdReviewState.currentPage = 1;
-    mdReviewState.pages = [];
-    mdReviewState.isDirty = false;
-    updateUnsavedHint();
+    renderImageStrip(content);
+    renderMdReviewPage(1);
+    syncLeftScrollToPage(1, false);
+  } catch (e) {
+    console.error('openMdReviewDocument:', e);
+    showToast('加载失败: ' + (e.message || '未知错误'), 'error');
+  }
+}
 
+function setEditMode(editing) {
+  // 已废弃：现在预览和编辑同时显示，不再需要切换
+  renderPreview();
+}
+
+function renderPreview() {
+  const editor = document.getElementById('mdreview-editor');
+  const preview = document.getElementById('mdreview-preview');
+  if (!preview) return;
+  let text = editor.value || '';
+  // 把页码注释换成可定位的 span，渲染后可在 DOM 里按像素位置判定当前页。
+  text = text.replace(/<!--\s*page\s*=\s*(\d+)\s*-->/g,
+    (_, n) => `<span class="md-page-anchor" data-page="${n}"></span>`);
+  if (typeof renderMarkdown === 'function') {
+    preview.innerHTML = renderMarkdown(text, mdReviewState.docId);
+  } else {
+    preview.textContent = text;
+  }
+  if (typeof renderMathInElement !== 'undefined') {
     try {
-        const doc = await API.get(`/api/documents/${docId}`);
-        mdReviewState.docPageCount = doc.page_count || 0;
-
-        let pages = [];
-        if (doc.pages_md) {
-            try {
-                const raw = JSON.parse(doc.pages_md);
-                if (Array.isArray(raw)) {
-                    pages = raw.map(item => {
-                        // New format: {content, checked}  /  Old format: plain string
-                        if (typeof item === 'object' && item !== null) {
-                            return { content: (item.content || ''), checked: !!item.checked };
-                        }
-                        return { content: (item || ''), checked: false };
-                    });
-                }
-            } catch (e) {
-                console.error('Failed to parse pages_md JSON:', e);
-            }
-        }
-        if (pages.length === 0 && doc.content_md) {
-            pages = parseContentMdPages(doc.content_md);
-        }
-
-        if (pages.length === 0) {
-            showToast('该文档没有 Markdown 内容', 'error');
-            document.getElementById('mdreview-main').style.display = 'none';
-            return;
-        }
-
-        mdReviewState.pages = pages;
-        document.getElementById('mdreview-main').style.display = 'flex';
-        renderCurrentPage();
-        updateMdReviewStatus(docId);
-        showToast(`已加载 ${pages.length} 页 OCR 内容`, 'info');
-    } catch (e) {
-        console.error('openMdReviewDocument:', e);
-        showToast('加载失败: ' + (e.message || '未知错误'), 'error');
-    }
+      renderMathInElement(preview, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '$', right: '$', display: false },
+          { left: '\\(', right: '\\)', display: false },
+        ],
+        throwOnError: false,
+      });
+    } catch (e) { /* ignore */ }
+  }
 }
 
-// ── Render current page ──
-
-function renderCurrentPage() {
-    const pageIdx = mdReviewState.currentPage - 1;
-    const page = mdReviewState.pages[pageIdx];
-    if (!page) return;
-
-    const img = document.getElementById('mdreview-page-image');
-    img.src = `/api/documents/${mdReviewState.docId}/page/${mdReviewState.currentPage}?t=${Date.now()}`;
-
-    const totalPages = mdReviewState.docPageCount || mdReviewState.pages.length || 0;
-    document.getElementById('mdreview-page-info').textContent =
-        `第 ${mdReviewState.currentPage} / ${totalPages} 页`;
-    document.getElementById('mdreview-page-title').textContent =
-        `第 ${mdReviewState.currentPage} 页`;
-    document.getElementById('mdreview-page-prev').disabled = mdReviewState.currentPage <= 1;
-    document.getElementById('mdreview-page-next').disabled = mdReviewState.currentPage >= totalPages;
-
-    const editor = document.getElementById('mdreview-page-editor');
-    editor.value = page.content || '';
-
-    document.getElementById('mdreview-page-checked').checked = page.checked || false;
+function rebuildAnchors() {
+  const editor = document.getElementById('mdreview-editor');
+  const text = editor.value;
+  const anchors = [];
+  const re = /<!--\s*page\s*=\s*(\d+)\s*-->/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const before = text.substring(0, m.index);
+    const lineIndex = before.split('\n').length - 1;
+    anchors.push({ page: parseInt(m[1]), offset: m.index, lineIndex });
+  }
+  mdReviewState.anchors = anchors;
 }
 
-function saveCurrentPageToState() {
-    const pageIdx = mdReviewState.currentPage - 1;
-    if (pageIdx >= 0 && pageIdx < mdReviewState.pages.length) {
-        const editor = document.getElementById('mdreview-page-editor');
-        if (editor) {
-            mdReviewState.pages[pageIdx].content = editor.value;
-        }
+// ── 左侧图片流 ──
+// 把单张图片改为可纵向滚动的页面流，支持预加载和平滑跟随。
+
+let _isProgrammaticScroll = false;
+
+function renderImageStrip(content) {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const total = mdReviewState.pageCount;
+
+  wrapper.innerHTML = '';
+
+  if (mdReviewState.isTextDoc) {
+    // 纯文本文档：左边显示原始文本内容，删除 <!-- page=N --> 标记
+    const textDiv = document.createElement('div');
+    textDiv.className = 'mdreview-text-content';
+    textDiv.textContent = (content || '').replace(/<!--\s*page\s*=\s*\d+\s*-->/g, '').trim();
+    wrapper.appendChild(textDiv);
+    return;
+  }
+
+  for (let i = 1; i <= total; i++) {
+    const item = document.createElement('div');
+    item.className = 'mdreview-strip-item';
+    item.dataset.page = i;
+
+    const label = document.createElement('div');
+    label.className = 'mdreview-strip-label';
+    label.textContent = `第 ${i} 页`;
+
+    const img = document.createElement('img');
+    img.dataset.page = i;
+    img.alt = `第 ${i} 页`;
+
+    item.appendChild(label);
+    item.appendChild(img);
+    wrapper.appendChild(item);
+  }
+}
+
+function loadImageRange(centerPage) {
+  if (mdReviewState.isTextDoc) return;
+  const range = 2;
+  const start = Math.max(1, centerPage - range);
+  const end = Math.min(mdReviewState.pageCount, centerPage + range);
+
+  for (let i = start; i <= end; i++) {
+    const img = document.querySelector(`.mdreview-strip-item[data-page="${i}"] img`);
+    if (img && !img.src) {
+      img.src = `/api/documents/${mdReviewState.docId}/page/${i}?t=${Date.now()}`;
     }
+  }
+}
+
+function highlightImagePage(pageNum) {
+  if (mdReviewState.isTextDoc) return;
+  document.querySelectorAll('.mdreview-strip-item').forEach(item => {
+    item.classList.toggle('active', parseInt(item.dataset.page) === pageNum);
+  });
+}
+
+function syncLeftScrollToPage(pageNum, smooth) {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const item = wrapper.querySelector(`.mdreview-strip-item[data-page="${pageNum}"]`);
+  if (!item) return;
+
+  const wrapperHeight = wrapper.clientHeight;
+  const itemTop = item.offsetTop;
+  const itemHeight = item.offsetHeight;
+  const targetScroll = itemTop - wrapperHeight / 2 + itemHeight / 2;
+
+  _isProgrammaticScroll = true;
+  if (smooth) {
+    wrapper.scrollTo({ top: Math.max(0, targetScroll), behavior: 'smooth' });
+  } else {
+    wrapper.scrollTop = Math.max(0, targetScroll);
+  }
+  requestAnimationFrame(() => { _isProgrammaticScroll = false; });
+}
+
+function onImageStripScroll() {
+  if (mdReviewState.isTextDoc) {
+    // 纯文本文档：左边滚动时同步高亮/页码（仅 1 页）
+    if (mdReviewState.currentPage !== 1) {
+      mdReviewState.currentPage = 1;
+      updatePageNav(1);
+    }
+    return;
+  }
+  // 只更新当前页和高亮，预加载图片，不联动右边
+  const closestPage = detectPageFromImageScroll();
+  if (closestPage !== mdReviewState.currentPage) {
+    mdReviewState.currentPage = closestPage;
+    updatePageNav(closestPage);
+    highlightImagePage(closestPage);
+  }
+  loadImageRange(closestPage);
+}
+
+function renderMdReviewPage(pageNum) {
+  const total = mdReviewState.pageCount || 0;
+  const clamped = Math.max(1, total > 0 ? Math.min(pageNum, total) : pageNum);
+  mdReviewState.currentPage = clamped;
+
+  document.getElementById('mdreview-page-info').textContent = `第 ${clamped} / ${total || '?'} 页`;
+  document.getElementById('mdreview-page-prev').disabled = clamped <= 1;
+  document.getElementById('mdreview-page-next').disabled = total > 0 && clamped >= total;
+
+  highlightImagePage(clamped);
+  loadImageRange(clamped);
 }
 
 function mdReviewPageNav(dir) {
-    const totalPages = mdReviewState.docPageCount || mdReviewState.pages.length || 0;
-    if (totalPages <= 0) return;
-
-    const newPage = mdReviewState.currentPage + dir;
-    if (newPage < 1 || newPage > totalPages) return;
-
-    saveCurrentPageToState();
-    mdReviewState.currentPage = newPage;
-    renderCurrentPage();
+  const next = mdReviewState.currentPage + dir;
+  if (next < 1) return;
+  if (mdReviewState.pageCount && next > mdReviewState.pageCount) return;
+  syncEditorToPage(next);
+  syncPreviewToPage(next);
+  renderMdReviewPage(next);
+  syncLeftScrollToPage(next, true);
 }
 
-// ── Save / Dirty tracking ──
+let _syncRaf = null;
 
-function markDirty() {
-    mdReviewState.isDirty = true;
-    updateUnsavedHint();
+function detectPageFromScroll(el) {
+  const anchors = mdReviewState.anchors;
+  if (anchors.length === 0) return mdReviewState.currentPage;
+
+  const midPixel = el.getBoundingClientRect().top + el.clientHeight / 2;
+  let pickedPage = anchors[0].page;
+
+  if (el.id === 'mdreview-preview') {
+    const spans = el.querySelectorAll('.md-page-anchor');
+    if (spans.length === 0) return mdReviewState.currentPage;
+    for (const span of spans) {
+      let ref = span;
+      let el2 = span.nextElementSibling;
+      while (el2 && el2.offsetHeight === 0) {
+        el2 = el2.nextElementSibling;
+      }
+      if (el2) ref = el2;
+      const top = ref.getBoundingClientRect().top;
+      if (top <= midPixel) pickedPage = parseInt(span.dataset.page);
+      else break;
+    }
+  } else {
+    const totalChars = Math.max(1, el.value.length);
+    const midChar = (el.scrollTop + el.clientHeight / 2) / Math.max(1, el.scrollHeight) * totalChars;
+    for (const a of anchors) {
+      if (a.offset <= midChar) pickedPage = a.page;
+      else break;
+    }
+  }
+
+  return pickedPage;
 }
 
-function updateUnsavedHint() {
-    const hint = document.getElementById('mdreview-unsaved-hint');
-    if (hint) hint.style.display = mdReviewState.isDirty ? 'inline' : 'none';
+function detectPageFromImageScroll() {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const midY = wrapper.scrollTop + wrapper.clientHeight / 2;
+  const items = wrapper.querySelectorAll('.mdreview-strip-item');
+  let closestPage = mdReviewState.currentPage;
+  let closestDist = Infinity;
+
+  for (const item of items) {
+    const itemMid = item.offsetTop + item.offsetHeight / 2;
+    const dist = Math.abs(itemMid - midY);
+    if (dist < closestDist) {
+      closestDist = dist;
+      closestPage = parseInt(item.dataset.page);
+    }
+  }
+
+  return closestPage;
 }
 
-async function saveAllPages() {
-    if (!mdReviewState.docId || mdReviewState.pages.length === 0) return;
+function updatePageNav(pageNum) {
+  const total = mdReviewState.pageCount || 0;
+  const clamped = Math.max(1, total > 0 ? Math.min(pageNum, total) : pageNum);
 
-    saveCurrentPageToState();
-
-    const pagesData = mdReviewState.pages.map(p => ({
-        content: p.content || '',
-        checked: p.checked || false,
-    }));
-    const pagesMdJson = JSON.stringify(pagesData, null, 0);
-    const checkedCount = pagesData.filter(p => p.checked).length;
-
-    try {
-        await API.put(`/api/documents/${mdReviewState.docId}/pages-md`, {
-            pages_md: pagesMdJson,
-        });
-        mdReviewState.isDirty = false;
-        updateUnsavedHint();
-        updateMdReviewStatus(mdReviewState.docId);
-        showToast(`已保存，${checkedCount}/${mdReviewState.pages.length} 页已审核`, 'success');
-    } catch (e) {
-        showToast('保存失败: ' + (e.message || '未知错误'), 'error');
-    }
+  document.getElementById('mdreview-page-info').textContent = `第 ${clamped} / ${total || '?'} 页`;
+  document.getElementById('mdreview-page-prev').disabled = clamped <= 1;
+  document.getElementById('mdreview-page-next').disabled = total > 0 && clamped >= total;
 }
 
-// ── Complete review (merge pages + trigger structuring) ──
-
-async function completeMdReview() {
-    const unchecked = mdReviewState.pages.filter(p => !p.checked).length;
-    if (unchecked > 0) {
-        if (!confirm(`还有 ${unchecked} 页未标记"已审核"，确定合并并结构化吗？`)) return;
+// 获取指定页在右边的参考位置。
+// 预览态：用 span 后面第一个可见元素的 DOM 像素位置（相对于容器内容顶部）。
+// 编辑态：用字符偏移量（anchor.offset）。
+function getRightAnchorPosition(el, pageNum) {
+  if (el.id === 'mdreview-preview') {
+    const span = el.querySelector(`.md-page-anchor[data-page="${pageNum}"]`);
+    if (span) {
+      let ref = span;
+      let el2 = span.nextElementSibling;
+      while (el2 && el2.offsetHeight === 0) {
+        el2 = el2.nextElementSibling;
+      }
+      if (el2) ref = el2;
+      return ref.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
     }
+    return 0;
+  }
+  const anchor = mdReviewState.anchors.find(a => a.page === pageNum);
+  return anchor ? anchor.offset : 0;
+}
 
-    saveCurrentPageToState();
+// 获取指定页在左边的像素位置（取 item 中线）
+function getLeftAnchorPosition(pageNum) {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const item = wrapper.querySelector(`.mdreview-strip-item[data-page="${pageNum}"]`);
+  if (!item) return 0;
+  return item.offsetTop + item.offsetHeight / 2;
+}
 
-    const pagesData = mdReviewState.pages.map(p => ({
-        content: p.content || '',
-        checked: p.checked || false,
-    }));
-    const pagesMdJson = JSON.stringify(pagesData, null, 0);
+// 右边滚动 → 同步左边图片流：在两个锚点之间线性插值。
+function syncLeftToRightScroll(rightEl) {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const anchors = mdReviewState.anchors;
 
-    try {
-        await API.put(`/api/documents/${mdReviewState.docId}/pages-md`, {
-            pages_md: pagesMdJson,
-        });
-    } catch (e) {
-        showToast('保存失败: ' + e.message, 'error');
-        return;
+  if (anchors.length === 0) {
+    const ratio = rightEl.scrollTop / Math.max(1, rightEl.scrollHeight);
+    wrapper.scrollTop = ratio * wrapper.scrollHeight;
+    return;
+  }
+
+  let ratio = 0;
+  let leftIdx = 0;
+
+  if (rightEl.id === 'mdreview-preview') {
+    // 预览态：像素空间插值
+    const scrollMid = rightEl.scrollTop + rightEl.clientHeight / 2;
+    for (let i = 0; i < anchors.length - 1; i++) {
+      const pos1 = getRightAnchorPosition(rightEl, anchors[i].page);
+      const pos2 = getRightAnchorPosition(rightEl, anchors[i + 1].page);
+      if (pos1 <= scrollMid && scrollMid < pos2) {
+        leftIdx = i;
+        ratio = (scrollMid - pos1) / (pos2 - pos1);
+        break;
+      }
     }
-
-    try {
-        const result = await API.post(`/api/documents/${mdReviewState.docId}/merge-pages`);
-        showToast(`结构化完成，共 ${result.total} 条条款`, 'success');
-        updateMdReviewStatus(mdReviewState.docId);
-        mdReviewState.isDirty = false;
-        updateUnsavedHint();
-    } catch (e) {
-        showToast('合并/结构化失败: ' + (e.message || '未知错误'), 'error');
+  } else {
+    // 编辑态：先把像素映射到字符偏移量，再在字符空间插值
+    const totalChars = Math.max(1, rightEl.value.length);
+    const midChar = (rightEl.scrollTop + rightEl.clientHeight / 2) / Math.max(1, rightEl.scrollHeight) * totalChars;
+    for (let i = 0; i < anchors.length - 1; i++) {
+      if (anchors[i].offset <= midChar && midChar < anchors[i + 1].offset) {
+        leftIdx = i;
+        ratio = (midChar - anchors[i].offset) / (anchors[i + 1].offset - anchors[i].offset);
+        break;
+      }
     }
+  }
+
+  const left1 = getLeftAnchorPosition(anchors[leftIdx].page);
+  const left2 = getLeftAnchorPosition(anchors[Math.min(leftIdx + 1, anchors.length - 1)].page);
+  const target = left1 + ratio * (left2 - left1) - wrapper.clientHeight / 2;
+  wrapper.scrollTop = Math.max(0, target);
+}
+
+// 左边滚动 → 同步编辑区：在两个锚点之间线性插值（字符偏移量空间）。
+function syncRightToLeftScroll() {
+  const wrapper = document.getElementById('mdreview-image-wrapper');
+  const editor = document.getElementById('mdreview-editor');
+  const anchors = mdReviewState.anchors;
+
+  if (anchors.length === 0) {
+    const ratio = wrapper.scrollTop / Math.max(1, wrapper.scrollHeight);
+    editor.scrollTop = ratio * editor.scrollHeight;
+    return;
+  }
+
+  // 左边：在像素空间找到当前位置所在的两个锚点之间
+  const scrollMid = wrapper.scrollTop + wrapper.clientHeight / 2;
+  let ratio = 0;
+  let leftIdx = 0;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const pos1 = getLeftAnchorPosition(anchors[i].page);
+    const pos2 = getLeftAnchorPosition(anchors[i + 1].page);
+    if (pos1 <= scrollMid && scrollMid < pos2) {
+      leftIdx = i;
+      ratio = (scrollMid - pos1) / (pos2 - pos1);
+      break;
+    }
+  }
+
+  // 字符偏移量空间插值
+  const c1 = anchors[leftIdx].offset;
+  const c2 = anchors[Math.min(leftIdx + 1, anchors.length - 1)].offset;
+  const midChar = c1 + ratio * (c2 - c1);
+  const totalChars = Math.max(1, editor.value.length);
+  const targetScroll = (midChar / totalChars) * editor.scrollHeight - editor.clientHeight / 2;
+  editor.scrollTop = Math.max(0, targetScroll);
+}
+
+function onImageWheel(e) {
+  if (e.ctrlKey) return;
+  e.preventDefault();
+  const dir = e.deltaY > 0 ? 1 : -1;
+  mdReviewPageNav(dir);
+}
+
+function onContentScroll(el) {
+  // 独立滚动，不联动
+  return;
+}
+
+// 预览滚动 → 同步编辑区：在两个锚点之间线性插值（预览像素空间 → 编辑字符空间）。
+function syncEditorFromPreview(preview) {
+  const editor = document.getElementById('mdreview-editor');
+  const anchors = mdReviewState.anchors;
+  if (anchors.length === 0) return;
+
+  const scrollMid = preview.scrollTop + preview.clientHeight / 2;
+  let ratio = 0;
+  let idx = 0;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const pos1 = getRightAnchorPosition(preview, anchors[i].page);
+    const pos2 = getRightAnchorPosition(preview, anchors[i + 1].page);
+    if (pos1 <= scrollMid && scrollMid < pos2) {
+      idx = i;
+      ratio = (scrollMid - pos1) / (pos2 - pos1);
+      break;
+    }
+  }
+
+  const c1 = anchors[idx].offset;
+  const c2 = anchors[Math.min(idx + 1, anchors.length - 1)].offset;
+  const midChar = c1 + ratio * (c2 - c1);
+  const totalChars = Math.max(1, editor.value.length);
+  const target = (midChar / totalChars) * editor.scrollHeight - editor.clientHeight / 2;
+  editor.scrollTop = Math.max(0, target);
+}
+
+// 编辑区滚动 → 同步预览：在两个锚点之间线性插值（编辑字符空间 → 预览像素空间）。
+function syncPreviewFromEditor(editor) {
+  const preview = document.getElementById('mdreview-preview');
+  const anchors = mdReviewState.anchors;
+  if (anchors.length === 0) return;
+
+  const totalChars = Math.max(1, editor.value.length);
+  const midChar = (editor.scrollTop + editor.clientHeight / 2) / Math.max(1, editor.scrollHeight) * totalChars;
+  let ratio = 0;
+  let idx = 0;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    if (anchors[i].offset <= midChar && midChar < anchors[i + 1].offset) {
+      idx = i;
+      ratio = (midChar - anchors[i].offset) / (anchors[i + 1].offset - anchors[i].offset);
+      break;
+    }
+  }
+
+  const pos1 = getRightAnchorPosition(preview, anchors[idx].page);
+  const pos2 = getRightAnchorPosition(preview, anchors[Math.min(idx + 1, anchors.length - 1)].page);
+  const target = pos1 + ratio * (pos2 - pos1) - preview.clientHeight / 2;
+  preview.scrollTop = Math.max(0, target);
+}
+
+// 显式翻页：跳转到指定锚点（用于按钮）
+function syncEditorToPage(pageNum) {
+  const anchors = mdReviewState.anchors;
+  if (anchors.length === 0) return;
+
+  let targetIdx = -1;
+  for (let i = 0; i < anchors.length; i++) {
+    const a = anchors[i];
+    if (a.page === pageNum) { targetIdx = i; break; }
+    if (a.page < pageNum) targetIdx = i;
+  }
+  if (targetIdx < 0) targetIdx = 0;
+  const target = anchors[targetIdx];
+
+  const editor = document.getElementById('mdreview-editor');
+  const totalChars = Math.max(1, editor.value.length);
+  const charPos = (target.offset / totalChars) * editor.scrollHeight;
+  editor.scrollTop = Math.max(0, charPos - editor.clientHeight / 2);
+}
+
+function syncPreviewToPage(pageNum) {
+  const anchors = mdReviewState.anchors;
+  if (anchors.length === 0) return;
+
+  let targetIdx = -1;
+  for (let i = 0; i < anchors.length; i++) {
+    const a = anchors[i];
+    if (a.page === pageNum) { targetIdx = i; break; }
+    if (a.page < pageNum) targetIdx = i;
+  }
+  if (targetIdx < 0) targetIdx = 0;
+  const target = anchors[targetIdx];
+  const nextAnchor = anchors[targetIdx + 1];
+
+  const preview = document.getElementById('mdreview-preview');
+  const span = preview.querySelector(`.md-page-anchor[data-page="${target.page}"]`);
+  if (span) {
+    let ref = span;
+    let el2 = span.nextElementSibling;
+    while (el2 && el2.offsetHeight === 0) el2 = el2.nextElementSibling;
+    if (el2) ref = el2;
+    const previewRect = preview.getBoundingClientRect();
+    const refTop = ref.getBoundingClientRect().top - previewRect.top + preview.scrollTop;
+    let endTop;
+    if (nextAnchor) {
+      const nextSpan = preview.querySelector(`.md-page-anchor[data-page="${nextAnchor.page}"]`);
+      if (nextSpan) {
+        let nextRef = nextSpan;
+        let n2 = nextSpan.nextElementSibling;
+        while (n2 && n2.offsetHeight === 0) n2 = n2.nextElementSibling;
+        if (n2) nextRef = n2;
+        endTop = nextRef.getBoundingClientRect().top - previewRect.top + preview.scrollTop;
+      } else {
+        endTop = preview.scrollHeight;
+      }
+    } else {
+      endTop = preview.scrollHeight;
+    }
+    const midPixel = Math.min((refTop + endTop) / 2, refTop + preview.clientHeight / 2);
+    preview.scrollTop = Math.max(0, midPixel - preview.clientHeight / 2);
+  }
+}
+
+function mdInsert(before, placeholder, after) {
+  const ta = document.getElementById('mdreview-editor');
+  if (!ta) return;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const selected = ta.value.substring(start, end) || placeholder || '';
+  const insertion = before + selected + (after || '');
+  ta.value = ta.value.substring(0, start) + insertion + ta.value.substring(end);
+  const caretStart = start + before.length;
+  ta.selectionStart = caretStart;
+  ta.selectionEnd = caretStart + selected.length;
+  ta.focus();
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function updateMdReviewHints() {
+  document.getElementById('mdreview-unsaved-hint').style.display = mdReviewState.dirty ? 'inline' : 'none';
+  document.getElementById('mdreview-saving-hint').style.display = mdReviewState.saving ? 'inline' : 'none';
+}
+
+function clearIdleTimer() {
+  if (mdReviewState.idleTimer) {
+    clearTimeout(mdReviewState.idleTimer);
+    mdReviewState.idleTimer = null;
+  }
+}
+
+function resetIdleTimer() {
+  clearIdleTimer();
+  mdReviewState.idleTimer = setTimeout(() => {
+    if (mdReviewState.dirty && !mdReviewState.saving) {
+      saveMdReview({ silent: true });
+    }
+  }, 60_000);
+}
+
+async function saveMdReview(opts = {}) {
+  if (!mdReviewState.docId) return;
+  if (mdReviewState.saving) return;
+  const editor = document.getElementById('mdreview-editor');
+  const content = editor.value;
+
+  mdReviewState.saving = true;
+  updateMdReviewHints();
+  try {
+    await API.put(`/api/documents/${mdReviewState.docId}/standards-md`, { content_md: content });
+    mdReviewState.dirty = false;
+    if (!opts.silent) showToast('已保存', 'success');
+  } catch (e) {
+    showToast('保存失败: ' + (e.message || '未知错误'), 'error');
+  } finally {
+    mdReviewState.saving = false;
+    updateMdReviewHints();
+  }
+}
+
+async function rebuildMdReviewIndex() {
+  if (!mdReviewState.docId) {
+    showToast('请先选择规范', 'error');
+    return;
+  }
+  if (mdReviewState.dirty) {
+    if (!confirm('当前 md 有未保存的修改，重建会基于已保存的内容。先保存再重建？')) return;
+    await saveMdReview({ silent: true });
+  }
+  if (!confirm('将按 Markdown 标题重新拆分章节并重建向量索引，操作不可撤销。确定继续？')) return;
+
+  const btn = document.getElementById('mdreview-rebuild');
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '重建中...';
+  try {
+    const res = await API.post(`/api/documents/${mdReviewState.docId}/split-local`);
+    showToast(res.message || '重建完成', 'success');
+    loadDocuments();
+  } catch (e) {
+    showToast('重建失败: ' + (e.message || '未知错误'), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
 }
 
 /* ── Figure Browser ── */
@@ -2017,4 +2201,719 @@ function insertFigureRef(figureId) {
     ta.focus();
     closeFigureBrowser();
     showToast('已插入图片引用', 'info');
+}
+
+/* ── Table Editor ── */
+
+let _tableEditorState = {
+    rows: [],
+    targetTextareaId: null,
+    selectionStart: 0,
+    selectionEnd: 0,
+    activeRow: -1,
+    activeCol: -1,
+    merges: [],
+    isHtmlInput: false,
+};
+
+function parseMarkdownTable(text) {
+    const trimmed = text.trim();
+    if (trimmed.includes('<table')) {
+        return parseHtmlTable(trimmed);
+    }
+    const lines = trimmed.split('\n');
+    const rows = [];
+    for (const line of lines) {
+        const lineTrimmed = line.trim();
+        if (!lineTrimmed.startsWith('|')) continue;
+        if (/^\|?\s*:?-+:?\s*(\|.*)?$/.test(lineTrimmed)) continue;
+        const cells = lineTrimmed.split('|').map(c => c.trim()).filter(c => c !== '');
+        if (cells.length > 0) rows.push(cells);
+    }
+    return rows;
+}
+
+function parseHtmlTable(html) {
+    const rows = [];
+    const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let trMatch;
+    while ((trMatch = trRegex.exec(html)) !== null) {
+        const trContent = trMatch[1];
+        const cells = [];
+        const cellRegex = /<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
+        let cellMatch;
+        while ((cellMatch = cellRegex.exec(trContent)) !== null) {
+            let text = cellMatch[1].replace(/<[^>]+>/g, '').trim();
+            cells.push(text);
+        }
+        if (cells.length > 0) rows.push(cells);
+    }
+    return rows;
+}
+
+function generateMarkdownTable(rows) {
+    if (rows.length === 0) return '';
+    const colCount = Math.max(...rows.map(r => r.length));
+    const padded = rows.map(r => {
+        const copy = r.slice();
+        while (copy.length < colCount) copy.push('');
+        return copy;
+    });
+    let md = '';
+    for (let i = 0; i < padded.length; i++) {
+        md += '| ' + padded[i].join(' | ') + ' |\n';
+        if (i === 0) {
+            md += '| ' + Array(colCount).fill('---').join(' | ') + ' |\n';
+        }
+    }
+    return md;
+}
+
+function generateHtmlTable(rows, merges) {
+    if (rows.length === 0) return '';
+    const colCount = Math.max(...rows.map(r => r.length));
+    const mergeMap = [];
+    for (let i = 0; i < rows.length; i++) {
+        mergeMap[i] = [];
+        for (let j = 0; j < colCount; j++) {
+            mergeMap[i][j] = { isStart: false, isCovered: false, merge: null };
+        }
+    }
+    for (const m of merges) {
+        mergeMap[m.row][m.col] = { isStart: true, isCovered: false, merge: m };
+        for (let i = m.row; i < m.row + m.rowSpan && i < rows.length; i++) {
+            for (let j = m.col; j < m.col + m.colSpan && j < colCount; j++) {
+                if (i === m.row && j === m.col) continue;
+                if (mergeMap[i] && mergeMap[i][j]) {
+                    mergeMap[i][j] = { isStart: false, isCovered: true, merge: m };
+                }
+            }
+        }
+    }
+    let html = '<table>\n';
+    for (let i = 0; i < rows.length; i++) {
+        html += '  <tr>\n';
+        for (let j = 0; j < colCount; j++) {
+            const cellInfo = mergeMap[i]?.[j];
+            if (!cellInfo || cellInfo.isCovered) continue;
+            let attrs = '';
+            if (cellInfo.isStart) {
+                if (cellInfo.merge.colSpan > 1) attrs += ` colspan="${cellInfo.merge.colSpan}"`;
+                if (cellInfo.merge.rowSpan > 1) attrs += ` rowspan="${cellInfo.merge.rowSpan}"`;
+            }
+            const tag = i === 0 ? 'th' : 'td';
+            const content = escapeHtml(rows[i][j] || '');
+            html += `    <${tag}${attrs}>${content}</${tag}>\n`;
+        }
+        html += '  </tr>\n';
+    }
+    html += '</table>';
+    return html;
+}
+
+function isCellMerged(row, col) {
+    const merges = _tableEditorState.merges || [];
+    for (const m of merges) {
+        if (row >= m.row && row < m.row + m.rowSpan &&
+            col >= m.col && col < m.col + m.colSpan) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function focusCell(row, col) {
+    const input = document.querySelector(`#table-editor-grid input[data-row="${row}"][data-col="${col}"]`);
+    if (input) {
+        input.focus();
+        _tableEditorState.activeRow = row;
+        _tableEditorState.activeCol = col;
+    }
+}
+
+function openTableEditor(textareaId) {
+    const ta = document.getElementById(textareaId);
+    if (!ta) return;
+
+    const selected = ta.value.substring(ta.selectionStart, ta.selectionEnd).trim();
+    let rows = [];
+    let isHtml = false;
+    if (selected && (selected.includes('|') || selected.includes('<table'))) {
+        rows = parseMarkdownTable(selected);
+        isHtml = selected.includes('<table');
+    }
+    if (rows.length === 0) {
+        rows = [['', '', ''], ['', '', '']];
+    }
+
+    _tableEditorState = {
+        rows: rows,
+        targetTextareaId: textareaId,
+        selectionStart: ta.selectionStart,
+        selectionEnd: ta.selectionEnd,
+        activeRow: -1,
+        activeCol: -1,
+        merges: [],
+        isHtmlInput: isHtml,
+    };
+
+    renderTableEditorGrid();
+    bindTableEditorActions();
+    document.getElementById('table-editor-overlay').style.display = 'flex';
+}
+
+function renderTableEditorGrid() {
+    const container = document.getElementById('table-editor-grid');
+    const rows = _tableEditorState.rows;
+    const merges = _tableEditorState.merges || [];
+
+    if (rows.length === 0) {
+        container.innerHTML = '<p style="text-align:center;color:var(--text-muted);padding:16px">空表格</p>';
+        return;
+    }
+
+    const colCount = Math.max(...rows.map(r => r.length));
+
+    // Build merge lookup map
+    const mergeMap = [];
+    for (let i = 0; i < rows.length; i++) {
+        mergeMap[i] = [];
+        for (let j = 0; j < colCount; j++) {
+            mergeMap[i][j] = { isStart: false, isCovered: false, merge: null };
+        }
+    }
+    for (const m of merges) {
+        mergeMap[m.row][m.col] = { isStart: true, isCovered: false, merge: m };
+        for (let i = m.row; i < m.row + m.rowSpan && i < rows.length; i++) {
+            for (let j = m.col; j < m.col + m.colSpan && j < colCount; j++) {
+                if (i === m.row && j === m.col) continue;
+                if (mergeMap[i] && mergeMap[i][j]) {
+                    mergeMap[i][j] = { isStart: false, isCovered: true, merge: m };
+                }
+            }
+        }
+    }
+
+    let html = '<table style="width:100%;border-collapse:collapse">';
+    for (let i = 0; i < rows.length; i++) {
+        html += '<tr>';
+        for (let j = 0; j < colCount; j++) {
+            const cellInfo = mergeMap[i]?.[j];
+            if (!cellInfo || cellInfo.isCovered) continue;
+
+            const val = escapeHtml(rows[i][j] || '');
+            const isMerged = cellInfo.isStart;
+            const borderStyle = isMerged
+                ? 'border:2px solid var(--accent-soft)'
+                : 'border:1px solid var(--border)';
+
+            let tdAttrs = '';
+            if (isMerged) {
+                if (cellInfo.merge.colSpan > 1) tdAttrs += ` colspan="${cellInfo.merge.colSpan}"`;
+                if (cellInfo.merge.rowSpan > 1) tdAttrs += ` rowspan="${cellInfo.merge.rowSpan}"`;
+            }
+
+            html += `<td style="padding:0;${borderStyle};min-width:80px"${tdAttrs}>
+                <input type="text" data-row="${i}" data-col="${j}" value="${val}"
+                    onfocus="_tableEditorState.activeRow=${i};_tableEditorState.activeCol=${j};"
+                    style="width:100%;padding:8px 10px;border:none;background:var(--bg);color:var(--text-primary);font-size:14px;font-family:var(--font-body);outline:none">
+            </td>`;
+        }
+        html += '</tr>';
+    }
+    html += '</table>';
+    container.innerHTML = html;
+
+    // Focus active cell or first input
+    const { activeRow, activeCol } = _tableEditorState;
+    if (activeRow >= 0 && activeCol >= 0) {
+        const inp = container.querySelector(`input[data-row="${activeRow}"][data-col="${activeCol}"]`);
+        if (inp) inp.focus();
+        else container.querySelector('input')?.focus();
+    } else {
+        container.querySelector('input')?.focus();
+    }
+}
+
+function collectTableEditorData() {
+    const rows = _tableEditorState.rows;
+    const inputs = document.querySelectorAll('#table-editor-grid input');
+    inputs.forEach(inp => {
+        const r = parseInt(inp.dataset.row);
+        const c = parseInt(inp.dataset.col);
+        if (!rows[r]) rows[r] = [];
+        rows[r][c] = inp.value;
+    });
+}
+
+function bindTableEditorActions() {
+    const addRowBtn = document.getElementById('table-add-row');
+    const addColBtn = document.getElementById('table-add-col');
+    const delRowBtn = document.getElementById('table-del-row');
+    const delColBtn = document.getElementById('table-del-col');
+    const mergeRightBtn = document.getElementById('table-merge-right');
+    const mergeDownBtn = document.getElementById('table-merge-down');
+    const splitBtn = document.getElementById('table-split');
+    const confirmBtn = document.getElementById('table-confirm');
+
+    const cloneAndReplace = (btn, handler) => {
+        if (!btn) return;
+        const newBtn = btn.cloneNode(true);
+        btn.parentNode.replaceChild(newBtn, btn);
+        newBtn.addEventListener('click', handler);
+    };
+
+    // +行: 在光标所在行下方插入
+    cloneAndReplace(addRowBtn, () => {
+        collectTableEditorData();
+        const { rows, activeRow } = _tableEditorState;
+        const colCount = rows.length > 0 ? Math.max(...rows.map(r => r.length)) : 3;
+        const insertIndex = (activeRow >= 0 && activeRow < rows.length) ? activeRow + 1 : rows.length;
+        rows.splice(insertIndex, 0, Array(colCount).fill(''));
+        _tableEditorState.activeRow = insertIndex;
+        renderTableEditorGrid();
+    });
+
+    // +列: 在光标所在列右边插入
+    cloneAndReplace(addColBtn, () => {
+        collectTableEditorData();
+        const { rows, activeCol } = _tableEditorState;
+        const colCount = rows[0]?.length || 0;
+        const insertIndex = (activeCol >= 0 && activeCol < colCount) ? activeCol + 1 : colCount;
+        for (const row of rows) {
+            row.splice(insertIndex, 0, '');
+        }
+        _tableEditorState.activeCol = insertIndex;
+        renderTableEditorGrid();
+    });
+
+    // -行: 删除光标所在行
+    cloneAndReplace(delRowBtn, () => {
+        collectTableEditorData();
+        const { rows, activeRow } = _tableEditorState;
+        if (rows.length <= 1) {
+            showToast('至少保留一行', 'error');
+            return;
+        }
+        const deleteIndex = (activeRow >= 0 && activeRow < rows.length) ? activeRow : rows.length - 1;
+        rows.splice(deleteIndex, 1);
+        // Remove merges that reference deleted row
+        _tableEditorState.merges = _tableEditorState.merges.filter(m =>
+            deleteIndex < m.row || deleteIndex >= m.row + m.rowSpan
+        );
+        // Adjust merge row positions
+        for (const m of _tableEditorState.merges) {
+            if (m.row > deleteIndex) m.row--;
+        }
+        _tableEditorState.activeRow = Math.min(deleteIndex, rows.length - 1);
+        renderTableEditorGrid();
+    });
+
+    // -列: 删除光标所在列
+    cloneAndReplace(delColBtn, () => {
+        collectTableEditorData();
+        const { rows, activeCol } = _tableEditorState;
+        const colCount = rows[0]?.length || 0;
+        if (colCount <= 1) {
+            showToast('至少保留一列', 'error');
+            return;
+        }
+        const deleteIndex = (activeCol >= 0 && activeCol < colCount) ? activeCol : colCount - 1;
+        for (const row of rows) {
+            row.splice(deleteIndex, 1);
+        }
+        // Remove merges that reference deleted column
+        _tableEditorState.merges = _tableEditorState.merges.filter(m =>
+            deleteIndex < m.col || deleteIndex >= m.col + m.colSpan
+        );
+        // Adjust merge column positions
+        for (const m of _tableEditorState.merges) {
+            if (m.col > deleteIndex) m.col--;
+        }
+        _tableEditorState.activeCol = Math.min(deleteIndex, colCount - 2);
+        renderTableEditorGrid();
+    });
+
+    // 向右合并
+    cloneAndReplace(mergeRightBtn, () => {
+        collectTableEditorData();
+        const { rows, activeRow, activeCol, merges } = _tableEditorState;
+        if (activeRow < 0 || activeCol < 0) {
+            showToast('请先点击选择一个单元格', 'error');
+            return;
+        }
+        const colCount = rows[0]?.length || 0;
+        if (activeCol >= colCount - 1) {
+            showToast('当前单元格已在最右列，无法向右合并', 'error');
+            return;
+        }
+        if (isCellMerged(activeRow, activeCol + 1)) {
+            showToast('右侧单元格已被合并，无法合并', 'error');
+            return;
+        }
+        const existing = merges.find(m => m.row === activeRow && m.col === activeCol);
+        if (existing) {
+            existing.colSpan++;
+        } else {
+            merges.push({ row: activeRow, col: activeCol, colSpan: 2, rowSpan: 1 });
+        }
+        renderTableEditorGrid();
+    });
+
+    // 向下合并
+    cloneAndReplace(mergeDownBtn, () => {
+        collectTableEditorData();
+        const { rows, activeRow, activeCol, merges } = _tableEditorState;
+        if (activeRow < 0 || activeCol < 0) {
+            showToast('请先点击选择一个单元格', 'error');
+            return;
+        }
+        if (activeRow >= rows.length - 1) {
+            showToast('当前单元格已在最底行，无法向下合并', 'error');
+            return;
+        }
+        if (isCellMerged(activeRow + 1, activeCol)) {
+            showToast('下方单元格已被合并，无法合并', 'error');
+            return;
+        }
+        const existing = merges.find(m => m.row === activeRow && m.col === activeCol);
+        if (existing) {
+            existing.rowSpan++;
+        } else {
+            merges.push({ row: activeRow, col: activeCol, colSpan: 1, rowSpan: 2 });
+        }
+        renderTableEditorGrid();
+    });
+
+    // 拆分
+    cloneAndReplace(splitBtn, () => {
+        collectTableEditorData();
+        const { activeRow, activeCol, merges } = _tableEditorState;
+        if (activeRow < 0 || activeCol < 0) {
+            showToast('请先点击选择一个单元格', 'error');
+            return;
+        }
+        const idx = merges.findIndex(m => m.row === activeRow && m.col === activeCol);
+        if (idx < 0) {
+            showToast('当前单元格未被合并', 'error');
+            return;
+        }
+        merges.splice(idx, 1);
+        renderTableEditorGrid();
+    });
+
+    // 确定
+    cloneAndReplace(confirmBtn, () => {
+        collectTableEditorData();
+        _tableEditorState.rows = _tableEditorState.rows.filter(r => r.some(c => c.trim() !== ''));
+        if (_tableEditorState.rows.length === 0) {
+            closeTableEditor();
+            return;
+        }
+
+        const output = generateHtmlTable(_tableEditorState.rows, _tableEditorState.merges);
+
+        const ta = document.getElementById(_tableEditorState.targetTextareaId);
+        if (!ta) { closeTableEditor(); return; }
+
+        const hasSelection = _tableEditorState.selectionStart !== _tableEditorState.selectionEnd;
+        if (hasSelection) {
+            ta.value = ta.value.substring(0, _tableEditorState.selectionStart) + output + ta.value.substring(_tableEditorState.selectionEnd);
+            ta.selectionStart = ta.selectionEnd = _tableEditorState.selectionStart + output.length;
+        } else {
+            const start = ta.selectionStart;
+            ta.value = ta.value.substring(0, start) + output + ta.value.substring(start);
+            ta.selectionStart = ta.selectionEnd = start + output.length;
+        }
+        ta.focus();
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        closeTableEditor();
+        showToast('表格已插入', 'success');
+    });
+}
+
+function closeTableEditor() {
+    document.getElementById('table-editor-overlay').style.display = 'none';
+    _tableEditorState = {
+        rows: [],
+        targetTextareaId: null,
+        selectionStart: 0,
+        selectionEnd: 0,
+        activeRow: -1,
+        activeCol: -1,
+        merges: [],
+        isHtmlInput: false,
+    };
+}
+
+// ═══════════════════════════════════════════
+// WRITING ASSISTANT
+// ═══════════════════════════════════════════
+
+let waCurrentTab = 'paste';
+let waSelectedFile = null;
+let waCurrentResult = null;
+
+function toggleWritingAssistant() {
+  const entry = document.getElementById('writing-assistant-entry');
+  const panel = document.getElementById('writing-assistant-panel');
+  if (!entry || !panel) return;
+  const isVisible = panel.style.display !== 'none';
+  if (isVisible) {
+    panel.style.display = 'none';
+    entry.style.display = 'flex';
+  } else {
+    panel.style.display = 'block';
+    entry.style.display = 'none';
+  }
+}
+
+function switchWaTab(tab) {
+  waCurrentTab = tab;
+  document.querySelectorAll('.wa-tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.tab === tab);
+  });
+  document.querySelectorAll('.wa-tab-content').forEach(c => {
+    c.classList.toggle('active', c.id === 'wa-tab-' + tab);
+  });
+}
+
+function handleWaFileSelect(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  waSelectedFile = file;
+  const filenameEl = document.getElementById('wa-upload-filename');
+  if (filenameEl) {
+    filenameEl.textContent = file.name;
+  }
+}
+
+// Drag and drop for upload area
+(function initWaDragDrop() {
+  const uploadArea = document.getElementById('wa-upload-area');
+  const fileInput = document.getElementById('wa-file-input');
+  if (!uploadArea || !fileInput) return;
+
+  uploadArea.addEventListener('click', () => fileInput.click());
+
+  uploadArea.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    uploadArea.classList.add('dragover');
+  });
+
+  uploadArea.addEventListener('dragleave', () => {
+    uploadArea.classList.remove('dragover');
+  });
+
+  uploadArea.addEventListener('drop', (e) => {
+    e.preventDefault();
+    uploadArea.classList.remove('dragover');
+    const files = e.dataTransfer.files;
+    if (files.length > 0) {
+      fileInput.files = files;
+      waSelectedFile = files[0];
+      const filenameEl = document.getElementById('wa-upload-filename');
+      if (filenameEl) {
+        filenameEl.textContent = files[0].name;
+      }
+    }
+  });
+})();
+
+async function submitWritingAssistant() {
+  const docType = document.getElementById('wa-doc-type').value;
+  const checkFormat = document.getElementById('wa-opt-format').checked;
+  const checkLanguage = document.getElementById('wa-opt-language').checked;
+  const checkError = document.getElementById('wa-opt-error').checked;
+  const btn = document.getElementById('wa-submit-btn');
+
+  let body;
+  let headers = {};
+
+  if (waCurrentTab === 'paste') {
+    const text = document.getElementById('wa-paste-text').value.trim();
+    if (!text) {
+      showToast('请输入公文文本', 'error');
+      return;
+    }
+    body = JSON.stringify({
+      doc_type: docType,
+      text: text,
+      options: {
+        format: checkFormat,
+        language: checkLanguage,
+        error: checkError
+      }
+    });
+    headers['Content-Type'] = 'application/json';
+  } else {
+    if (!waSelectedFile) {
+      showToast('请选择要上传的文件', 'error');
+      return;
+    }
+    const formData = new FormData();
+    formData.append('doc_type', docType);
+    formData.append('file', waSelectedFile);
+    formData.append('options', JSON.stringify({
+      format: checkFormat,
+      language: checkLanguage,
+      error: checkError
+    }));
+    body = formData;
+  }
+
+  // Show loading, hide input
+  document.getElementById('wa-step-input').style.display = 'none';
+  document.getElementById('wa-step-loading').style.display = 'block';
+  document.getElementById('wa-step-result').style.display = 'none';
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '处理中...';
+  }
+
+  try {
+    const opts = { method: 'POST', credentials: 'include' };
+    if (waCurrentTab === 'paste') {
+      opts.headers = headers;
+      opts.body = body;
+    } else {
+      opts.body = body;
+    }
+    const resp = await fetch('/api/writing/assist', opts);
+    if (resp.status === 401) {
+      localStorage.removeItem('user');
+      window.location.href = '/static/login.html';
+      return;
+    }
+    const data = await resp.json();
+    if (!resp.ok) {
+      const detail = data.detail || `HTTP ${resp.status}`;
+      const msg = typeof detail === 'string' ? detail
+        : Array.isArray(detail) ? detail.map(e => e.msg).join('; ')
+        : '请求失败';
+      throw new Error(msg);
+    }
+    waCurrentResult = data;
+    renderWaResult(data);
+  } catch (e) {
+    showToast('提交失败: ' + e.message, 'error');
+    resetWritingAssistant();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '开始修改';
+    }
+  }
+}
+
+function renderWaResult(data) {
+  document.getElementById('wa-step-loading').style.display = 'none';
+  document.getElementById('wa-step-result').style.display = 'block';
+
+  // Summary (only for upload route)
+  const summaryEl = document.getElementById('wa-result-summary');
+  if (data.input_method === 'upload' && data.changes && data.changes.length > 0) {
+    const counts = { error: 0, warning: 0, suggestion: 0 };
+    for (const c of data.changes) {
+      if (counts[c.severity] !== undefined) counts[c.severity]++;
+    }
+    summaryEl.innerHTML = `
+      <div class="wa-summary-card">
+        <div class="wa-summary-count error">${counts.error}</div>
+        <div class="wa-summary-label">错误</div>
+      </div>
+      <div class="wa-summary-card">
+        <div class="wa-summary-count warning">${counts.warning}</div>
+        <div class="wa-summary-label">警告</div>
+      </div>
+      <div class="wa-summary-card">
+        <div class="wa-summary-count suggestion">${counts.suggestion}</div>
+        <div class="wa-summary-label">建议</div>
+      </div>
+    `;
+  } else {
+    summaryEl.innerHTML = '';
+  }
+
+  // Revised text
+  const revisedEl = document.getElementById('wa-revised-text');
+  revisedEl.textContent = data.revised_text || '';
+
+  // Changes list
+  const changesEl = document.getElementById('wa-changes-list');
+  if (data.changes && data.changes.length > 0) {
+    let html = '';
+    for (let i = 0; i < data.changes.length; i++) {
+      const c = data.changes[i];
+      html += `
+        <div class="wa-change-item">
+          <div class="wa-change-header">
+            <span class="wa-change-num">${i + 1}</span>
+            <span class="wa-change-badge ${escapeHtml(c.severity)}">${severityLabel(c.severity)}</span>
+            <span class="wa-change-type">${typeLabel(c.type)}</span>
+          </div>
+          <div class="wa-change-original">${escapeHtml(c.original || '')}</div>
+          <div class="wa-change-revised">${escapeHtml(c.revised || '')}</div>
+          <div class="wa-change-reason">${escapeHtml(c.reason || '')}</div>
+          ${c.source ? `<div class="wa-change-source">来源: ${escapeHtml(c.source)}</div>` : ''}
+        </div>
+      `;
+    }
+    changesEl.innerHTML = html;
+  } else {
+    changesEl.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:40px 20px">未发现需要修改的内容</p>';
+  }
+
+  // Download button
+  const downloadBtn = document.getElementById('wa-download-btn');
+  if (downloadBtn) {
+    if (data.word_download_url) {
+      downloadBtn.style.display = 'inline-flex';
+      downloadBtn.onclick = () => {
+        window.location.href = data.word_download_url;
+      };
+    } else if (data.session_id) {
+      downloadBtn.style.display = 'inline-flex';
+      downloadBtn.onclick = () => {
+        window.location.href = `/api/writing/${data.session_id}/download`;
+      };
+    } else {
+      downloadBtn.style.display = 'none';
+    }
+  }
+}
+
+function resetWritingAssistant() {
+  waCurrentResult = null;
+  waSelectedFile = null;
+  document.getElementById('wa-paste-text').value = '';
+  document.getElementById('wa-upload-filename').textContent = '';
+  document.getElementById('wa-file-input').value = '';
+  document.getElementById('wa-step-input').style.display = 'block';
+  document.getElementById('wa-step-loading').style.display = 'none';
+  document.getElementById('wa-step-result').style.display = 'none';
+  document.getElementById('wa-result-summary').innerHTML = '';
+  document.getElementById('wa-revised-text').textContent = '';
+  document.getElementById('wa-changes-list').innerHTML = '';
+}
+
+function copyWaResult() {
+  const text = document.getElementById('wa-revised-text').textContent;
+  if (!text) return;
+  navigator.clipboard.writeText(text).then(() => {
+    showToast('已复制到剪贴板', 'success');
+  }).catch(() => {
+    showToast('复制失败', 'error');
+  });
+}
+
+function severityLabel(sev) {
+  const map = { error: '错误', warning: '警告', suggestion: '建议' };
+  return map[sev] || sev;
+}
+
+function typeLabel(type) {
+  const map = { format: '格式', language: '用语', error: '错误', structure: '结构' };
+  return map[type] || type;
 }
