@@ -18,6 +18,7 @@ def startup():
 
 async def _warmup_document_indexer():
     """Trigger model loading once at startup so search_chunks is fast later."""
+    import asyncio
     import logging
     logger = logging.getLogger(__name__)
     try:
