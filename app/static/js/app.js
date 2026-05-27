@@ -2728,7 +2728,12 @@ async function submitWritingAssistant() {
   const btn = document.getElementById('wa-submit-btn');
 
   let body;
-  let headers = {};
+
+  const optionsJson = JSON.stringify({
+    check_format: checkFormat,
+    check_language: checkLanguage,
+    check_errors: checkError
+  });
 
   if (waCurrentTab === 'paste') {
     const text = document.getElementById('wa-paste-text').value.trim();
@@ -2736,30 +2741,21 @@ async function submitWritingAssistant() {
       showToast('请输入公文文本', 'error');
       return;
     }
-    body = JSON.stringify({
-      doc_type: docType,
-      text: text,
-      options: {
-        format: checkFormat,
-        language: checkLanguage,
-        error: checkError
-      }
-    });
-    headers['Content-Type'] = 'application/json';
+    body = new FormData();
+    body.append('doc_type', docType);
+    body.append('input_method', 'paste');
+    body.append('input_text', text);
+    body.append('options', optionsJson);
   } else {
     if (!waSelectedFile) {
       showToast('请选择要上传的文件', 'error');
       return;
     }
-    const formData = new FormData();
-    formData.append('doc_type', docType);
-    formData.append('file', waSelectedFile);
-    formData.append('options', JSON.stringify({
-      format: checkFormat,
-      language: checkLanguage,
-      error: checkError
-    }));
-    body = formData;
+    body = new FormData();
+    body.append('doc_type', docType);
+    body.append('input_method', 'upload');
+    body.append('file', waSelectedFile);
+    body.append('options', optionsJson);
   }
 
   // Show loading, hide input
@@ -2773,14 +2769,11 @@ async function submitWritingAssistant() {
   }
 
   try {
-    const opts = { method: 'POST', credentials: 'include' };
-    if (waCurrentTab === 'paste') {
-      opts.headers = headers;
-      opts.body = body;
-    } else {
-      opts.body = body;
-    }
-    const resp = await fetch('/api/writing/assist', opts);
+    const resp = await fetch('/api/writing/assist', {
+      method: 'POST',
+      credentials: 'include',
+      body: body
+    });
     if (resp.status === 401) {
       localStorage.removeItem('user');
       window.location.href = '/static/login.html';
