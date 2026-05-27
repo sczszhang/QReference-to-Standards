@@ -147,7 +147,7 @@
 
 ### 3.2 笔记管理
 
-笔记文件存放在 `docs/superpowers/note/` 目录：
+笔记文件存放在 `data/writing-notes/` 目录：
 
 | 文件 | 用途 | 使用方式 |
 |------|------|---------|
@@ -430,7 +430,7 @@ GET /api/writing/{session_id}/download
 
 ### 7.1 新增笔记
 
-1. 在 `docs/superpowers/note/` 目录添加 `.md` 文件
+1. 在 `data/writing-notes/` 目录添加 `.md` 文件
 2. 在笔记加载器中注册新文件和加载条件
 3. 无需重启服务，下次请求自动生效
 
@@ -473,5 +473,5 @@ GET /api/writing/{session_id}/download
 
 | 文件 | 类型 | 说明 |
 |------|------|------|
-| `docs/superpowers/note/*.md` | 现有 | 笔记文件（已在项目中） |
+| `data/writing-notes/*.md` | 现有 | 笔记文件（已在项目中） |
 | `requirements.txt` | 修改 | 增加 python-docx、PyPDF2/pdfplumber 依赖 |
