@@ -39,26 +39,39 @@ class WritingAssistant:
                 "fallback_message": "[AI 功能未配置，请在环境变量中设置 DEEPSEEK_API_KEY]",
             }
 
-        notes = self.note_loader.load_notes_for_options(doc_type, options)
-        query = self._build_standard_query(doc_type, options, notes)
-        standards = self._retrieve_standards(query)
+        try:
+            notes = self.note_loader.load_notes_for_options(doc_type, options)
+            query = self._build_standard_query(doc_type, options, notes)
+            standards = self._retrieve_standards(query)
 
-        prompt = self._build_prompt(doc_type, input_method, content, notes, standards)
-        response_text = await self._call_llm(prompt)
-        result = self._parse_response(response_text, doc_type, input_method)
+            prompt = self._build_prompt(doc_type, input_method, content, notes, standards)
+            response_text = await self._call_llm(prompt)
+            result = self._parse_response(response_text, doc_type, input_method)
 
-        session_id = str(uuid.uuid4())
-        result["session_id"] = session_id
-        result["doc_type"] = doc_type
-        result["input_method"] = input_method
-        result["referenced_standards"] = result.get("referenced_standards", [])
+            session_id = str(uuid.uuid4())
+            result["session_id"] = session_id
+            result["doc_type"] = doc_type
+            result["input_method"] = input_method
+            result["referenced_standards"] = result.get("referenced_standards", [])
 
-        if input_method == "paste":
-            changes = result.get("changes", [])
-            result["changes"] = [c for c in changes if c.get("type") != "format"]
+            if input_method == "paste":
+                changes = result.get("changes", [])
+                result["changes"] = [c for c in changes if c.get("type") != "format"]
 
-        self._save_session(session_id, result)
-        return result
+            self._save_session(session_id, result)
+            return result
+
+        except Exception as e:
+            logger.exception("Writing assistant processing failed")
+            return {
+                "session_id": str(uuid.uuid4()),
+                "doc_type": doc_type,
+                "input_method": input_method,
+                "revised_text": "[处理失败，请稍后重试]",
+                "changes": [],
+                "referenced_standards": [],
+                "error": str(e),
+            }
 
     @staticmethod
     def _build_standard_query(doc_type: str, options: dict, notes: dict) -> str:
@@ -69,9 +82,12 @@ class WritingAssistant:
             parts.append("用语")
         if options.get("check_errors"):
             parts.append("常见错误")
-        if "errors" in notes:
-            parts.append(notes["errors"][:100])
-        return " ".join(parts)
+        # Clean the query: remove markdown chars that break FTS5
+        query = " ".join(parts)
+        import re
+        query = re.sub(r"[#*\[\]()|><~^]", " ", query)
+        query = re.sub(r"\s+", " ", query).strip()
+        return query
 
     def _retrieve_standards(self, query: str) -> List[dict]:
         results = self.indexer.search_chunks(query, top_k=5)
