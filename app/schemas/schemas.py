@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List
 
 
@@ -181,3 +181,50 @@ class ReviewStateUpdate(BaseModel):
 
 class PagesMdRequest(BaseModel):
     pages_md: str  # JSON array of per-page markdown strings
+
+
+# ── Document Writing Assistant ──
+
+class WritingOptions(BaseModel):
+    check_format: bool = True
+    check_language: bool = True
+    check_errors: bool = True
+
+
+class WritingRequest(BaseModel):
+    doc_type: str = Field(..., min_length=1, max_length=50)
+    input_method: str = Field(..., pattern=r"^(paste|upload)$")
+    input_text: Optional[str] = Field(None, max_length=50000)
+    options: WritingOptions = Field(default_factory=WritingOptions)
+
+    @model_validator(mode="after")
+    def validate_paste_has_text(self):
+        if self.input_method == "paste" and not self.input_text:
+            raise ValueError("input_text is required when input_method is 'paste'")
+        return self
+
+
+class ChangeItem(BaseModel):
+    type: str = Field(..., pattern=r"^(format|language|error|structure)$")
+    severity: str = Field(..., pattern=r"^(error|warning|suggestion)$")
+    original: str
+    revised: str
+    reason: str
+    source: str
+
+
+class StandardRef(BaseModel):
+    doc_code: str
+    clause_number: str = ""
+    clause_title: str = ""
+    content: str = ""
+
+
+class WritingResponse(BaseModel):
+    session_id: str
+    doc_type: str
+    input_method: str
+    revised_text: str
+    changes: List[ChangeItem] = []
+    referenced_standards: List[StandardRef] = []
+    word_download_url: Optional[str] = None
