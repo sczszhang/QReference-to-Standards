@@ -42,7 +42,7 @@ class WritingAssistant:
         try:
             notes = self.note_loader.load_notes_for_options(doc_type, options)
             query = self._build_standard_query(doc_type, options, notes)
-            standards = self._retrieve_standards(query)
+            standards = await self._retrieve_standards(query)
 
             prompt = self._build_prompt(doc_type, input_method, content, notes, standards)
             response_text = await self._call_llm(prompt)
@@ -89,7 +89,21 @@ class WritingAssistant:
         query = re.sub(r"\s+", " ", query).strip()
         return query
 
-    def _retrieve_standards(self, query: str) -> List[dict]:
+    async def _retrieve_standards(self, query: str) -> List[dict]:
+        """Retrieve standard clauses with a 15s timeout to avoid blocking."""
+        import asyncio
+        loop = asyncio.get_event_loop()
+        try:
+            results = await asyncio.wait_for(
+                loop.run_in_executor(None, self._sync_retrieve_standards, query),
+                timeout=15.0,
+            )
+            return results
+        except asyncio.TimeoutError:
+            logger.warning("Standard retrieval timed out after 15s, skipping")
+            return []
+
+    def _sync_retrieve_standards(self, query: str) -> List[dict]:
         results = self.indexer.search_chunks(query, top_k=5)
         filtered = []
         for r in results:
