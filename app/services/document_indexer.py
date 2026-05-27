@@ -145,11 +145,8 @@ class DocumentIndexer:
 
         try:
             client, collection = self._ensure_client()
-            try:
-                results = collection.hybrid_search(safe_query, top_k=top_k, rerank=True)
-            except Exception:
-                # Fallback: reranker model may not be available
-                results = collection.hybrid_search(safe_query, top_k=top_k, rerank=False)
+            # Disable rerank to avoid deadlock when reranker weights are missing
+            results = collection.hybrid_search(safe_query, top_k=top_k, rerank=False)
 
             chunks = []
             for r in results:
