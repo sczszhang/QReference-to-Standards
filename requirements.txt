@@ -28,3 +28,7 @@ glmocr
 
 # ── QMD local hybrid search engine ──
 qmd>=0.1.0
+
+# ── Document writing assistant ──
+python-docx>=1.1.0
+PyPDF2>=3.0.0
