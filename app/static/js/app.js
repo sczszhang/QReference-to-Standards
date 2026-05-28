@@ -3029,6 +3029,7 @@ async function submitOutline() {
     if (!sessionId) {
       const outlineResp = await API.request('POST', '/api/writing/generate-outline', payload);
       sessionId = outlineResp.session_id;
+      if (outlineResp.outline) payload.outline = outlineResp.outline;
     }
 
     const draftResp = await API.request('POST', '/api/writing/generate-draft', {
@@ -3038,7 +3039,7 @@ async function submitOutline() {
     wbCurrentSessionId = sessionId;
 
     const editor = document.getElementById('draft-editor');
-    editor.innerHTML = (draftResp.final_text || '').replace(/\n/g, '<br>');
+    editor.innerHTML = escapeHtml(draftResp.final_text || '').replace(/\n/g, '<br>');
 
     switchEditorView('draft');
     showToast('文稿已生成', 'success');
