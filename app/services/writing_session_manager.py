@@ -9,7 +9,7 @@ from app import config
 
 logger = logging.getLogger(__name__)
 
-SESSIONS_DIR = config.DATA_DIR / "writing_sessions"
+SESSIONS_DIR = config.DATA_DIR / "writing_sessions" / "workbench"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -64,7 +64,7 @@ class WritingSessionManager:
 
     def list_sessions(self) -> List[dict]:
         sessions = []
-        for f in sorted(SESSIONS_DIR.glob("*.json"), reverse=True):
+        for f in SESSIONS_DIR.glob("*.json"):
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
                 sessions.append({
@@ -75,8 +75,10 @@ class WritingSessionManager:
                     "created_at": data.get("created_at", ""),
                     "updated_at": data.get("updated_at", ""),
                 })
-            except Exception:
+            except Exception as e:
+                logger.warning("Failed to read session file %s: %s", f.name, e)
                 continue
+        sessions.sort(key=lambda s: s.get("updated_at") or s.get("created_at") or "", reverse=True)
         return sessions
 
     def delete_session(self, session_id: str) -> bool:
