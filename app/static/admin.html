@@ -46,10 +46,6 @@
             <span class="nav-icon">&#x1F4DD;</span>
             反馈管理
           </button>
-          <button data-tab="review">
-            <span class="nav-icon">&#x1F50D;</span>
-            条款审核
-          </button>
           <button data-tab="mdreview">
             <span class="nav-icon">&#x1F4D6;</span>
             Markdown 审核
@@ -78,6 +74,8 @@
                   <option value="法律法规">法律法规</option>
                   <option value="合同模板">合同模板</option>
                   <option value="技术方案">技术方案</option>
+                  <option value="政策文件">政策文件</option>
+                  <option value="范文">范文</option>
                 </select>
               </div>
             </div>
@@ -97,10 +95,10 @@
             </div>
             <div class="form-group">
               <label>PDF 文件 *</label>
-              <input type="file" name="file" accept=".pdf" required>
+              <input type="file" name="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.rtf" required>
             </div>
             <button type="submit" class="btn btn-primary" style="width:auto">上传并处理</button>
-            <span style="font-size:12px;color:var(--text-muted);margin-left:12px">上传后自动进行 OCR 识别和向量索引</span>
+            <span style="font-size:12px;color:var(--text-muted);margin-left:12px">上传后自动提取文本和向量索引（PDF 走 OCR，其他格式直接提取文本）</span>
           </form>
 
           <!-- Batch Upload (temporarily disabled)
@@ -128,6 +126,8 @@
                 <option value="法律法规">法律法规</option>
                 <option value="合同模板">合同模板</option>
                 <option value="技术方案">技术方案</option>
+                <option value="政策文件">政策文件</option>
+                <option value="范文">范文</option>
               </select>
             </div>
             <table class="doc-table">
@@ -245,107 +245,43 @@
         </div>
 
         <!-- Review Tab -->
-        <div class="tab-content" id="tab-review">
-          <div class="admin-header">
-            <h3>条款审核</h3>
-          </div>
-          <div class="review-container">
-            <div class="review-toolbar">
-              <select id="review-doc-select"><option value="">请选择规范...</option></select>
-              <input type="number" id="review-page-filter" placeholder="页码" min="1" style="width:70px">
-              <select id="review-status-filter">
-                <option value="">全部</option>
-                <option value="uncorrected">未审核</option>
-                <option value="corrected">已审核</option>
-              </select>
-              <span id="review-stats" class="review-stats"></span>
-            </div>
-            <div class="review-main">
-              <div class="review-image-panel">
-                <img id="review-page-image" src="" alt="原页面图片">
-                <div class="review-image-controls">
-                  <button id="review-zoom-in">+</button>
-                  <button id="review-zoom-out">-</button>
-                  <button id="review-zoom-reset">重置</button>
-                </div>
-              </div>
-              <div class="review-form-panel">
-                <div class="review-form-header">
-                  <span id="review-clause-label">条款 #—</span>
-                  <span id="review-corrected-badge" class="badge-corrected" style="display:none">已审核</span>
-                </div>
-                <div class="review-form-fields">
-                  <label>编号 <input type="text" id="review-clause-number"></label>
-                  <label>标题 <input type="text" id="review-clause-title"></label>
-                  <label>类型
-                    <select id="review-clause-type">
-                      <option value="normal">正文</option>
-                      <option value="meta">元数据</option>
-                      <option value="appendix">附录</option>
-                    </select>
-                  </label>
-                  <label>页码 <input type="number" id="review-page-number" min="1"></label>
-                  <label>章节 <input type="text" id="review-chapter-title"></label>
-                  <label>关键词 <input type="text" id="review-keywords" placeholder="逗号分隔"></label>
-                  <label>正文
-                    <div id="review-content-display" class="review-content-rendered"></div>
-                    <textarea id="review-content-edit" rows="8" style="display:none"></textarea>
-                    <button type="button" id="review-edit-toggle" class="btn btn-sm" style="margin-top:4px">编辑正文</button>
-                    <button type="button" id="review-insert-figure" class="btn btn-sm" style="margin-top:4px">插入图片</button>
-                  </label>
-                </div>
-                <div class="review-form-actions">
-                  <button id="review-prev-btn" class="btn">← 上一条</button>
-                  <button id="review-save-btn" class="btn btn-primary">保存并标记已审</button>
-                  <button id="review-next-btn" class="btn">下一条 →</button>
-                  <button id="review-delete-btn" class="btn btn-danger" title="删除此条款（如空白页）">删除</button>
-                </div>
-                <div class="review-progress" id="review-progress"></div>
-              </div>
-            </div>
-            <div class="review-clause-list" id="review-clause-list"></div>
-          </div>
-        </div>
 
         <!-- Markdown Review Tab -->
         <div class="tab-content" id="tab-mdreview">
             <div class="admin-header">
-                <h3>Markdown 逐页审核</h3>
+                <h3>Markdown 对照阅读</h3>
                 <span style="font-size:12px;color:var(--text-muted);margin-left:12px">
-                    对照原图逐页审核 OCR 结果，全部完成后合并为完整 Markdown 并触发结构化
+                    左：原 PDF 页面图；右：standards 中的 md 内容。鼠标停在哪边滚哪边，另一边按 <code>&lt;!-- page=N --&gt;</code> 锚点跟随。
                 </span>
             </div>
             <div class="mdreview-container">
                 <div class="mdreview-topbar">
                     <select id="mdreview-doc-select">
-                        <option value="">请选择待审核规范...</option>
+                        <option value="">请选择规范...</option>
                     </select>
                     <span id="mdreview-status" class="review-stats"></span>
                     <span id="mdreview-unsaved-hint" style="display:none;font-size:12px;color:var(--warning)">有未保存的修改</span>
+                    <span id="mdreview-saving-hint" style="display:none;font-size:12px;color:var(--text-muted)">保存中...</span>
                     <span style="flex:1"></span>
-                    <button id="mdreview-save-pages" class="btn btn-primary btn-sm">保存当前修改</button>
-                    <button id="mdreview-complete" class="btn btn-primary btn-sm" style="background:var(--success)">合并并结构化</button>
+                    <button id="mdreview-save" class="btn btn-primary btn-sm">保存</button>
+                    <button id="mdreview-rebuild" class="btn btn-sm" style="background:var(--info);color:#fff;margin-left:8px">重建索引</button>
                 </div>
                 <div class="mdreview-main" id="mdreview-main" style="display:none">
-                    <div class="mdreview-left">
+                    <div class="mdreview-left" id="mdreview-left">
                         <div class="mdreview-page-nav">
                             <button id="mdreview-page-prev">← 上一页</button>
                             <span id="mdreview-page-info">第 1 / N 页</span>
                             <button id="mdreview-page-next">下一页 →</button>
                         </div>
-                        <div class="mdreview-image-wrapper" id="mdreview-image-wrapper">
-                            <img id="mdreview-page-image" src="" alt="页面图片">
-                        </div>
+                        <div class="mdreview-image-wrapper" id="mdreview-image-wrapper"></div>
                     </div>
-                    <div class="mdreview-right">
+                    <div class="mdreview-right" id="mdreview-right">
                         <div class="mdreview-page-header">
-                            <span id="mdreview-page-title">第 1 页</span>
-                            <label class="mdreview-reviewed-check">
-                                <input type="checkbox" id="mdreview-page-checked"> 已审核
-                            </label>
+                            <span id="mdreview-page-title">md 编辑</span>
+                            <span style="font-size:12px;color:var(--text-muted);margin-left:8px">超过 1 分钟未操作自动保存</span>
                         </div>
                         <div style="display:flex;flex-direction:column;height:100%;overflow:hidden;padding:12px">
-                            <div style="display:flex;gap:8px;margin-bottom:8px;flex-shrink:0">
+                            <div id="mdreview-toolbar" style="display:flex;gap:8px;margin-bottom:8px;flex-shrink:0;align-items:center">
                                 <button id="mdreview-insert-h2" class="btn btn-xs btn-ghost" title="插入二级标题">H2</button>
                                 <button id="mdreview-insert-h3" class="btn btn-xs btn-ghost" title="插入三级标题">H3</button>
                                 <span style="width:1px;background:var(--border)"></span>
@@ -356,12 +292,14 @@
                                 <button id="mdreview-insert-ol" class="btn btn-xs btn-ghost" title="有序列表">1.</button>
                                 <span style="width:1px;background:var(--border)"></span>
                                 <button id="mdreview-insert-table" class="btn btn-xs btn-ghost" title="插入表格">表格</button>
-                                <span style="width:1px;background:var(--border)"></span>
                                 <button id="mdreview-insert-figure" class="btn btn-xs btn-ghost" title="插入图片">图片</button>
                                 <span style="flex:1"></span>
-                                <span style="font-size:11px;color:var(--text-muted);line-height:24px">Markdown</span>
+                                <span style="font-size:11px;color:var(--text-muted);line-height:24px">上：预览 · 下：编辑</span>
                             </div>
-                            <textarea id="mdreview-page-editor" class="mdreview-page-editor" placeholder="此页 OCR 识别结果..."></textarea>
+                            <div id="mdreview-preview" class="mdreview-preview"></div>
+                            <div class="mdreview-editor-wrap">
+                                <textarea id="mdreview-editor" class="mdreview-page-editor" placeholder="standards/{code}/{code}.md 内容..."></textarea>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -385,6 +323,34 @@
     </div>
   </div>
 
+  <!-- Table Editor Modal -->
+  <div class="feedback-modal-overlay" id="table-editor-overlay" style="display:none" onclick="if(event.target===this)closeTableEditor()">
+    <div class="feedback-modal" style="width:700px;max-width:90vw">
+      <h3>编辑表格</h3>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">
+        在下方网格中直接编辑单元格，支持增删行列，确定后自动生成 Markdown 表格语法
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <button class="btn btn-xs btn-ghost" id="table-add-row">+ 行</button>
+        <button class="btn btn-xs btn-ghost" id="table-add-col">+ 列</button>
+        <button class="btn btn-xs btn-ghost" id="table-del-row">- 行</button>
+        <button class="btn btn-xs btn-ghost" id="table-del-col">- 列</button>
+        <span style="width:1px;background:var(--border)"></span>
+        <button class="btn btn-xs btn-ghost" id="table-merge-right">向右合并</button>
+        <button class="btn btn-xs btn-ghost" id="table-merge-down">向下合并</button>
+        <button class="btn btn-xs btn-ghost" id="table-split">拆分</button>
+      </div>
+      <div id="table-editor-grid" style="overflow-x:auto;max-height:400px;overflow-y:auto"></div>
+      <div class="modal-actions" style="margin-top:16px">
+        <button class="btn btn-ghost btn-sm" id="table-cancel" onclick="closeTableEditor()">取消</button>
+        <button class="btn btn-primary btn-sm" id="table-confirm">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="/static/js/app.js"></script>
   <script>initAdminPage();</script>
