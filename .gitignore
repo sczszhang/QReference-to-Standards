@@ -26,6 +26,8 @@ knowledge-base/
 # Data (generated)
 data/page_images/
 data/uploads/
+data/writing_sessions/
+data/search.index
 qreference.db
 
 # Worktrees
