@@ -4,7 +4,8 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTask, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse
 
 from app.routers.dependencies import get_current_user

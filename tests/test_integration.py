@@ -315,11 +315,11 @@ class TestDocuments:
         assert "格式不正确" in resp.json()["detail"]
 
     def test_upload_missing_code(self, client, auth_header):
-        """Upload without code → 400 (all types require code)."""
+        """规范 without code → 400 (only 规范 requires code)."""
         resp = client.post(
             "/api/documents/upload",
             headers=auth_header,
-            data={"title": "缺少编号", "doc_type": "规章制度"},
+            data={"title": "缺少编号", "doc_type": "规范"},
             files={"file": ("nocode.pdf", b"%PDF-1.4", "application/pdf")},
         )
         assert resp.status_code == 400
@@ -777,17 +777,16 @@ $$ S = \\sqrt{x^2 + y^2} $$
             assert resp.status_code == 200
             assert "fields" in resp.json()
     
-            # Verify vector was created
+            # Verify chunks were created
             from app.database import get_connection
             conn = get_connection()
-            vec = conn.execute(
-                text("SELECT embedding FROM vss_clauses WHERE clause_id = :cid"),
+            chunk_count = conn.execute(
+                text("SELECT COUNT(*) FROM chunks WHERE clause_id = :cid"),
                 {"cid": clause_id}
-            ).fetchone()
+            ).scalar()
             conn.close()
-            assert vec is not None
-            embedding = json.loads(vec.embedding)
-            assert len(embedding) == 768
+            assert chunk_count is not None
+            assert chunk_count > 0
     
     def test_rag_ask_endpoint(self, client, auth_header, user_token):
         """Ask endpoint in RAG mode returns answer with markdown fragments."""
