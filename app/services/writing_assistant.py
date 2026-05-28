@@ -90,22 +90,27 @@ class WritingAssistant:
         return query
 
     async def _retrieve_standards(self, query: str) -> List[dict]:
-        """Retrieve standard clauses with an 8s timeout (best-effort)."""
+        """Retrieve standard clauses with a 15s timeout to avoid blocking."""
         import asyncio
         loop = asyncio.get_event_loop()
         try:
             results = await asyncio.wait_for(
                 loop.run_in_executor(None, self._sync_retrieve_standards, query),
-                timeout=8.0,
+                timeout=15.0,
             )
             return results
         except asyncio.TimeoutError:
-            logger.warning("Standard retrieval timed out after 8s, skipping")
+            logger.warning("Standard retrieval timed out after 15s, skipping")
             return []
 
     def _sync_retrieve_standards(self, query: str) -> List[dict]:
         results = self.indexer.search_chunks(query, top_k=5)
-        return results
+        filtered = []
+        for r in results:
+            doc_code = r.get("doc_code", "")
+            if doc_code == "GB/T 9704" or "公文" in doc_code or "公文" in r.get("text", ""):
+                filtered.append(r)
+        return filtered
 
     def _build_prompt(
         self,
@@ -165,12 +170,10 @@ class WritingAssistant:
   "revised_text": "修改后的完整公文文本",
   "changes": [
     {{
-      "type": "format|language|error|structure",
-      "severity": "error|warning|suggestion",
+      "type": "format|language|logic|content",
       "original": "原文片段",
-      "revised": "修改后的片段",
-      "reason": "修改原因",
-      "source": "参考来源，没有则填空字符串"
+      "suggestion": "修改建议",
+      "reason": "修改原因"
     }}
   ],
   "referenced_standards": [
@@ -200,7 +203,7 @@ class WritingAssistant:
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0.3,
-                    "max_tokens": 4096,
+                    "max_tokens": 8192,
                     "response_format": {"type": "json_object"},
                 },
             )
@@ -234,14 +237,8 @@ class WritingAssistant:
         for change in parsed.get("changes", []):
             if not isinstance(change, dict):
                 continue
-            result["changes"].append({
-                "type": change.get("type", "error"),
-                "severity": change.get("severity", "warning"),
-                "original": change.get("original", ""),
-                "revised": change.get("revised", change.get("suggestion", "")),
-                "reason": change.get("reason", ""),
-                "source": change.get("source", ""),
-            })
+            if all(k in change for k in ("type", "original", "suggestion", "reason")):
+                result["changes"].append(change)
 
         for std in parsed.get("referenced_standards", []):
             if not isinstance(std, dict):
@@ -268,6 +265,8 @@ class WritingAssistant:
         except (json.JSONDecodeError, OSError):
             logger.exception("Failed to load session %s", session_id)
             return None
+
+    # ── Writing Workbench methods ──
 
     async def generate_outline(
         self,
