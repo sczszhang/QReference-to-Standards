@@ -10,6 +10,8 @@ patch_qmd_embedder()
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DOC_TYPE = "规范"
+
 
 class QmdResult:
     def __init__(self, document_id: str, text: str, score: float, metadata: dict):
@@ -47,7 +49,7 @@ class DocumentIndexer:
             self._collection = self._client.collection("standards")
         return self._client, self._collection
 
-    def index_document(self, code: str, md_path: Path, metadata: dict = None, doc_type: str = "规范"):
+    def index_document(self, code: str, md_path: Path, metadata: dict = None, doc_type: str = DEFAULT_DOC_TYPE):
         """将 Markdown 文件加入 QMD 索引。"""
         try:
             client, collection = self._ensure_client()
@@ -108,7 +110,7 @@ class DocumentIndexer:
             logger.exception("Failed to remove documents with prefix %s", prefix)
             return 0
 
-    def index_chunks(self, chunks: List[dict], doc_code: str, doc_type: str = "规范"):
+    def index_chunks(self, chunks: List[dict], doc_code: str, doc_type: str = DEFAULT_DOC_TYPE):
         """将 chunk 列表批量加入 QMD 索引。每个 chunk 作为独立 QMD document。"""
         try:
             client, collection = self._ensure_client()
@@ -167,7 +169,7 @@ class DocumentIndexer:
                 chunks.append({
                     "chunk_id": chunk_id,
                     "doc_code": doc_code,
-                    "doc_type": meta.get("doc_type", "规范"),
+                    "doc_type": meta.get("doc_type", DEFAULT_DOC_TYPE),
                     "clause_number": meta.get("clause_number", ""),
                     "clause_title": meta.get("clause_title", ""),
                     "section_path": meta.get("section_path", ""),
@@ -183,10 +185,12 @@ class DocumentIndexer:
             logger.exception("QMD chunk search failed for query: %s", query)
             return []
 
-    def search_by_type(self, query: str, doc_type: str, top_k: int = 5) -> List[dict]:
-        """Search chunks filtered by doc_type. Post-filters QMD results by metadata."""
-        results = self.search_chunks(query, top_k=top_k * 3)  # fetch more for filtering
-        filtered = [r for r in results if r.get("doc_type", "规范") == doc_type]
+    def search_by_type(self, query: str, doc_type: str, top_k: int = 10) -> List[dict]:
+        """Search chunks/documents filtered by type. Post-filters QMD results by metadata."""
+        if not doc_type:
+            raise ValueError("doc_type must be a non-empty string")
+        results = self.search_chunks(query, top_k=top_k * 3)
+        filtered = [r for r in results if r.get("doc_type", DEFAULT_DOC_TYPE) == doc_type]
         return filtered[:top_k]
 
     def remove_document_chunks(self, doc_code: str) -> int:
