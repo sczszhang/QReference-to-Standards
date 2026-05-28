@@ -183,6 +183,45 @@ class PagesMdRequest(BaseModel):
     pages_md: str  # JSON array of per-page markdown strings
 
 
+# ── Writing Workbench ──
+
+class OutlineRequest(BaseModel):
+    doc_type: str = Field(..., min_length=1, max_length=50)
+    title: str = Field(..., min_length=1, max_length=200)
+    issuing_office: Optional[str] = Field(None, max_length=200)
+    recipient: Optional[str] = Field(None, max_length=200)
+    cc: Optional[str] = Field(None, max_length=200)
+    date: Optional[str] = Field(None, max_length=50)
+    attachment: Optional[str] = Field(None, max_length=500)
+    outline: List[str] = Field(..., min_length=1)
+
+
+class DraftRequest(BaseModel):
+    session_id: str
+    outline: List[str] = Field(..., min_length=1)
+
+
+class WritingSessionResponse(BaseModel):
+    session_id: str
+    doc_type: str
+    title: str
+    status: str  # outline | draft
+    outline: List[str] = []
+    final_text: str = ""
+    history: List[dict] = []
+    created_at: str
+    updated_at: str
+
+
+class WritingSessionListItem(BaseModel):
+    session_id: str
+    title: str
+    doc_type: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
 # ── Document Writing Assistant ──
 
 class WritingOptions(BaseModel):
