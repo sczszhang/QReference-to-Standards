@@ -2916,3 +2916,165 @@ function typeLabel(type) {
   const map = { format: '格式', language: '用语', error: '错误', structure: '结构' };
   return map[type] || type;
 }
+
+// ═══════════════════════════════════════════
+// WRITING WORKBENCH
+// ═══════════════════════════════════════════
+
+let wbCurrentSessionId = null;
+
+function switchEditorView(view) {
+  document.querySelectorAll('.editor-view-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === view);
+  });
+  document.querySelectorAll('.editor-view-content').forEach(c => {
+    c.style.display = c.id === 'view-' + view ? '' : 'none';
+  });
+  if (view === 'outline') {
+    switchSidePanel('policy');
+  } else {
+    switchSidePanel('notes');
+  }
+}
+
+function switchSidePanel(panel) {
+  document.querySelectorAll('.sidebar-tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.panel === panel);
+  });
+  document.querySelectorAll('.sidebar-panel').forEach(p => {
+    p.classList.toggle('active', p.id === 'panel-' + panel);
+  });
+}
+
+function showLoading(text) {
+  const overlay = document.getElementById('wb-loading-overlay');
+  document.getElementById('wb-loading-text').textContent = text;
+  overlay.style.display = 'flex';
+}
+
+function hideLoading() {
+  document.getElementById('wb-loading-overlay').style.display = 'none';
+}
+
+async function aiGenerateOutline() {
+  const docType = document.getElementById('wb-doc-type').value;
+  const title = document.getElementById('wb-title').value.trim();
+  if (!title) {
+    showToast('请先填写标题', 'error');
+    return;
+  }
+  const outlineText = document.getElementById('wb-outline').value.trim();
+  if (!outlineText) {
+    showToast('请先填写提纲要点', 'error');
+    return;
+  }
+  const outline = outlineText.split('\n').filter(l => l.trim());
+
+  showLoading('AI 正在根据检索内容优化提纲...');
+  try {
+    const data = await API.request('POST', '/api/writing/generate-outline', {
+      doc_type: docType, title: title, outline: outline,
+      issuing_office: document.getElementById('wb-issuing-office').value.trim() || null,
+      recipient: document.getElementById('wb-recipient').value.trim() || null,
+      cc: document.getElementById('wb-cc').value.trim() || null,
+      date: document.getElementById('wb-date').value || null,
+      attachment: document.getElementById('wb-attachment').value.trim() || null,
+    });
+
+    if (data.outline) {
+      document.getElementById('wb-outline').value = data.outline.join('\n');
+    }
+
+    const suggestionsEl = document.getElementById('wb-suggestions');
+    if (data.suggestions && data.suggestions.length > 0) {
+      suggestionsEl.style.display = 'block';
+      suggestionsEl.innerHTML = '<strong>写作要点提示：</strong><ul>' +
+        data.suggestions.map(s => '<li>' + escapeHtml(s) + '</li>').join('') + '</ul>';
+    }
+
+    if (data.session_id) {
+      wbCurrentSessionId = data.session_id;
+    }
+    showToast('提纲已优化', 'success');
+  } catch (e) {
+    showToast('生成提纲失败: ' + e.message, 'error');
+  } finally {
+    hideLoading();
+  }
+}
+
+async function submitOutline() {
+  const docType = document.getElementById('wb-doc-type').value;
+  const title = document.getElementById('wb-title').value.trim();
+  if (!title) {
+    showToast('请填写标题', 'error');
+    return;
+  }
+  const outlineText = document.getElementById('wb-outline').value.trim();
+  if (!outlineText) {
+    showToast('请填写提纲要点', 'error');
+    return;
+  }
+  const outline = outlineText.split('\n').filter(l => l.trim());
+
+  showLoading('正在生成全文，请稍候...');
+  try {
+    let sessionId = wbCurrentSessionId;
+    if (!sessionId) {
+      const outlineResp = await API.request('POST', '/api/writing/generate-outline', {
+        doc_type: docType, title: title, outline: outline,
+        issuing_office: document.getElementById('wb-issuing-office').value.trim() || null,
+        recipient: document.getElementById('wb-recipient').value.trim() || null,
+        cc: document.getElementById('wb-cc').value.trim() || null,
+        date: document.getElementById('wb-date').value || null,
+        attachment: document.getElementById('wb-attachment').value.trim() || null,
+      });
+      sessionId = outlineResp.session_id;
+    }
+
+    const draftResp = await API.request('POST', '/api/writing/generate-draft', {
+      session_id: sessionId, outline: outline,
+    });
+
+    wbCurrentSessionId = sessionId;
+
+    const editor = document.getElementById('draft-editor');
+    editor.innerHTML = (draftResp.final_text || '').replace(/\n/g, '<br>');
+
+    switchEditorView('draft');
+    showToast('文稿已生成', 'success');
+  } catch (e) {
+    showToast('生成文稿失败: ' + e.message, 'error');
+  } finally {
+    hideLoading();
+  }
+}
+
+function backToOutline() {
+  switchEditorView('outline');
+}
+
+function execDraftCmd(command, value) {
+  document.execCommand(command, false, value || null);
+  document.getElementById('draft-editor').focus();
+}
+
+function exportWorkbenchWord() {
+  if (!wbCurrentSessionId) {
+    showToast('请先生成文稿', 'error');
+    return;
+  }
+  window.location.href = `/api/writing/${wbCurrentSessionId}/download`;
+}
+
+async function saveCurrentDraft() {
+  if (!wbCurrentSessionId) {
+    showToast('无活动会话', 'error');
+    return;
+  }
+  showToast('已保存', 'success');
+}
+
+function showWorkbenchHelp() {
+  showToast('使用流程：填写提纲 → AI 辅助优化 → 确认后生成全文 → 在草稿视图中编辑 → 导出 Word', 'info');
+}

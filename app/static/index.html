@@ -33,200 +33,225 @@
   </header>
 
   <div class="main-container">
+    <!-- Tab Bar -->
+    <div class="tab-bar">
+      <button class="tab-bar-btn active" data-tab="search" onclick="switchMainTab('search')">知识检索</button>
+      <button class="tab-bar-btn" data-tab="writing" onclick="switchMainTab('writing')">写作工作台</button>
+    </div>
+
     <!-- Search Section -->
-    <div class="search-section">
-      <div class="search-label">知识检索</div>
-      <div class="search-box">
-        <input type="text" id="search-input" placeholder="输入问题，如：1:500地形图的高程精度要求">
-        <button class="btn btn-primary" id="search-btn" style="width:auto;padding:14px 32px">搜索</button>
-      </div>
-      <div class="search-hint">支持自然语言搜索 · 例：1:500地形图高程精度、管线测量规范要求</div>
-    </div>
-
-    <!-- Writing Assistant Entry -->
-    <div class="writing-assistant-entry" id="writing-assistant-entry" onclick="toggleWritingAssistant()">
-      <div class="wa-entry-icon">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-          <polyline points="14 2 14 8 20 8"/>
-          <line x1="16" y1="13" x2="8" y2="13"/>
-          <line x1="16" y1="17" x2="8" y2="17"/>
-          <polyline points="10 9 9 9 8 9"/>
-        </svg>
-      </div>
-      <div class="wa-entry-text">
-        <div class="wa-entry-title">公文写作助手</div>
-        <div class="wa-entry-desc">粘贴或上传公文文本，智能检测格式、用语及常见错误</div>
-      </div>
-      <div class="wa-entry-arrow">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </div>
-    </div>
-
-    <!-- Writing Assistant Panel -->
-    <div class="writing-assistant-panel" id="writing-assistant-panel" style="display:none">
-      <div class="wa-panel-header">
-        <div class="wa-panel-title">公文写作助手</div>
-        <button class="wa-panel-close" onclick="toggleWritingAssistant()" title="关闭">✕</button>
-      </div>
-
-      <!-- Step 1: Input -->
-      <div class="wa-step" id="wa-step-input">
-        <div class="wa-form-group">
-          <label>公文类型</label>
-          <select id="wa-doc-type">
-            <option value="通知">通知</option>
-            <option value="报告">报告</option>
-            <option value="请示">请示</option>
-            <option value="函">函</option>
-            <option value="纪要">纪要</option>
-            <option value="批复">批复</option>
-            <option value="意见">意见</option>
-          </select>
+    <div class="tab-content-section" id="tab-search">
+      <div class="search-section">
+        <div class="search-label">知识检索</div>
+        <div class="search-box">
+          <input type="text" id="search-input" placeholder="输入问题，如：1:500地形图的高程精度要求">
+          <button class="btn btn-primary" id="search-btn" style="width:auto;padding:14px 32px">搜索</button>
         </div>
+        <div class="search-hint">支持自然语言搜索 · 例：1:500地形图高程精度、管线测量规范要求</div>
+      </div>
 
-        <div class="wa-tabs">
-          <button class="wa-tab active" data-tab="paste" onclick="switchWaTab('paste')">粘贴文本</button>
-          <button class="wa-tab" data-tab="upload" onclick="switchWaTab('upload')">上传文件</button>
-        </div>
+      <!-- Catalog Section -->
+      <div class="catalog-section" id="catalog-section" style="display:none">
+        <h3>规范清单目录</h3>
+        <div id="catalog-content"><p style="color:var(--text-muted);font-size:14px">加载中...</p></div>
+      </div>
 
-        <div class="wa-tab-content active" id="wa-tab-paste">
-          <textarea id="wa-paste-text" placeholder="请在此粘贴公文文本..."></textarea>
-        </div>
-
-        <div class="wa-tab-content" id="wa-tab-upload">
-          <div class="wa-upload-area" id="wa-upload-area">
-            <input type="file" id="wa-file-input" accept=".pdf" style="display:none" onchange="handleWaFileSelect(event)">
-            <div class="wa-upload-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="17 8 12 3 7 8"/>
-                <line x1="12" y1="3" x2="12" y2="15"/>
-              </svg>
+      <!-- Results -->
+      <div class="results-layout" id="results-layout">
+        <div class="results-panel" id="results-panel">
+          <div class="results-list" id="results">
+            <div class="empty-state">
+              <div class="empty-icon">
+                <svg viewBox="0 0 80 80" xmlns="http://www.w3.org/2000/svg">
+                  <line x1="0" y1="20" x2="80" y2="20" stroke="#D4CEC8" stroke-width="1"/>
+                  <line x1="0" y1="40" x2="80" y2="40" stroke="#D4CEC8" stroke-width="1"/>
+                  <line x1="0" y1="60" x2="80" y2="60" stroke="#D4CEC8" stroke-width="1"/>
+                  <line x1="20" y1="0" x2="20" y2="80" stroke="#D4CEC8" stroke-width="1"/>
+                  <line x1="40" y1="0" x2="40" y2="80" stroke="#D4CEC8" stroke-width="1"/>
+                  <line x1="60" y1="0" x2="60" y2="80" stroke="#D4CEC8" stroke-width="1"/>
+                  <ellipse cx="40" cy="40" rx="30" ry="20" stroke="#C5BFB8" stroke-width="1.2" fill="none"/>
+                  <ellipse cx="40" cy="40" rx="22" ry="14" stroke="#C5BFB8" stroke-width="1" fill="none"/>
+                  <ellipse cx="40" cy="40" rx="14" ry="8" stroke="#C5BFB8" stroke-width="0.8" fill="none"/>
+                  <circle cx="44" cy="36" r="16" stroke="#9C958E" stroke-width="2.5" fill="none"/>
+                  <circle cx="44" cy="36" r="16" stroke="#F97316" stroke-width="1" fill="none" opacity="0.4"/>
+                  <line x1="55" y1="47" x2="68" y2="60" stroke="#9C958E" stroke-width="3" stroke-linecap="round"/>
+                  <line x1="55" y1="47" x2="68" y2="60" stroke="#F97316" stroke-width="1.5" stroke-linecap="round" opacity="0.3"/>
+                  <circle cx="44" cy="36" r="2.5" fill="#F97316" opacity="0.8"/>
+                </svg>
+              </div>
+              <p>输入问题开始搜索</p>
+              <p class="empty-sub">系统将自动检索规范数据库中相关的条款</p>
             </div>
-            <p>点击或拖拽文件到此处上传</p>
-            <p class="wa-upload-hint">仅支持文字型 PDF</p>
-            <div class="wa-upload-filename" id="wa-upload-filename"></div>
           </div>
         </div>
 
-        <div class="wa-options">
-          <label class="wa-checkbox">
-            <input type="checkbox" id="wa-opt-format" checked>
-            <span>格式规范</span>
-          </label>
-          <label class="wa-checkbox">
-            <input type="checkbox" id="wa-opt-language" checked>
-            <span>用语规范</span>
-          </label>
-          <label class="wa-checkbox">
-            <input type="checkbox" id="wa-opt-error" checked>
-            <span>常见错误</span>
-          </label>
+        <div class="preview-panel" id="preview-panel" style="display:none">
+          <div class="preview-header">
+            <div>
+              <div class="preview-doc-title" id="preview-doc-title"></div>
+              <div class="preview-page-info" id="preview-page-info"></div>
+            </div>
+            <div class="preview-controls">
+              <button class="preview-nav-btn" id="preview-prev" title="上一页">&#8249;</button>
+              <button class="preview-nav-btn" id="preview-next" title="下一页">&#8250;</button>
+              <button class="preview-close" id="preview-close" title="关闭">&#10005;</button>
+            </div>
+          </div>
+          <div class="preview-image-container" id="preview-image-container">
+            <div class="preview-annot-layer" id="preview-annot-layer">
+              <img id="preview-image" class="preview-image" alt="PDF 页面预览">
+            </div>
+          </div>
+          <div class="preview-text-container" id="preview-text-container" style="display:none">
+            <pre id="preview-text-content"></pre>
+          </div>
+          <div class="preview-footer">
+            <span class="preview-footer-label">跳转到</span>
+            <input type="number" class="preview-page-input" id="preview-page-input" value="1" min="1">
+            <span class="preview-footer-label" id="preview-total-pages">/ 0</span>
+            <button class="preview-go-btn" id="preview-go-btn">跳转</button>
+          </div>
         </div>
-
-        <button class="btn btn-primary" id="wa-submit-btn" onclick="submitWritingAssistant()">开始修改</button>
       </div>
+    </div>
 
-      <!-- Step 2: Loading -->
-      <div class="wa-step" id="wa-step-loading" style="display:none">
+    <!-- Writing Workbench Section -->
+    <div class="tab-content-section" id="tab-writing" style="display:none">
+      <div class="workbench-panel">
+        <div class="workbench-header">
+          <div class="workbench-title">写作工作台</div>
+          <div class="workbench-header-actions">
+            <button class="btn btn-ghost btn-sm" onclick="showWorkbenchHelp()">帮助</button>
+          </div>
+        </div>
+        <div class="workbench-body">
+          <!-- LEFT: Editor Area -->
+          <div class="workbench-editor">
+            <div class="editor-view-tabs">
+              <button class="editor-view-btn active" data-view="outline" onclick="switchEditorView('outline')">大纲</button>
+              <button class="editor-view-btn" data-view="draft" onclick="switchEditorView('draft')">草稿</button>
+            </div>
+            <!-- Outline View -->
+            <div class="editor-view-content active" id="view-outline">
+              <div class="outline-form">
+                <div class="outline-form-row">
+                  <div class="outline-form-group">
+                    <label>文种</label>
+                    <select id="wb-doc-type">
+                      <option value="通知">通知</option>
+                      <option value="报告">报告</option>
+                      <option value="请示">请示</option>
+                      <option value="函">函</option>
+                      <option value="纪要">纪要</option>
+                      <option value="通报">通报</option>
+                      <option value="批复">批复</option>
+                      <option value="意见">意见</option>
+                    </select>
+                  </div>
+                  <div class="outline-form-group" style="flex:2">
+                    <label>标题</label>
+                    <input type="text" id="wb-title" placeholder="输入公文标题">
+                  </div>
+                </div>
+                <div class="outline-form-row">
+                  <div class="outline-form-group">
+                    <label>发文单位</label>
+                    <input type="text" id="wb-issuing-office" placeholder="如：自然资源部">
+                  </div>
+                  <div class="outline-form-group">
+                    <label>主送机关</label>
+                    <input type="text" id="wb-recipient" placeholder="如：各省自然资源厅">
+                  </div>
+                </div>
+                <div class="outline-form-row">
+                  <div class="outline-form-group">
+                    <label>抄送机关</label>
+                    <input type="text" id="wb-cc" placeholder="可选">
+                  </div>
+                  <div class="outline-form-group">
+                    <label>日期</label>
+                    <input type="date" id="wb-date">
+                  </div>
+                  <div class="outline-form-group">
+                    <label>附件说明</label>
+                    <input type="text" id="wb-attachment" placeholder="可选">
+                  </div>
+                </div>
+                <div class="outline-form-group">
+                  <label>提纲要点 <span style="font-weight:400;color:var(--text-muted)">（每行一个要点）</span></label>
+                  <textarea id="wb-outline" rows="10" placeholder="每行一个要点，如：&#10;1. 项目背景和意义&#10;2. 主要工作内容&#10;3. 技术路线和方法&#10;4. 预期成果"></textarea>
+                </div>
+                <div class="outline-suggestions" id="wb-suggestions" style="display:none"></div>
+                <div class="outline-form-actions">
+                  <button class="btn btn-ghost btn-sm" id="wb-ai-outline-btn" onclick="aiGenerateOutline()">AI 辅助优化</button>
+                  <button class="btn btn-primary" id="wb-generate-btn" onclick="submitOutline()">生成文稿</button>
+                </div>
+              </div>
+            </div>
+            <!-- Draft View -->
+            <div class="editor-view-content" id="view-draft" style="display:none">
+              <div class="draft-toolbar">
+                <button class="btn btn-ghost btn-sm" onclick="backToOutline()">← 返回大纲</button>
+                <div class="draft-toolbar-spacer"></div>
+                <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchWord()">导出 Word</button>
+                <button class="btn btn-ghost btn-sm" onclick="saveCurrentDraft()">保存</button>
+              </div>
+              <div class="draft-editor-container">
+                <div class="draft-editor-toolbar">
+                  <button onclick="execDraftCmd('bold')" title="加粗"><b>B</b></button>
+                  <button onclick="execDraftCmd('italic')" title="斜体"><i>I</i></button>
+                  <button onclick="execDraftCmd('underline')" title="下划线"><u>U</u></button>
+                  <span class="draft-tb-sep"></span>
+                  <button onclick="execDraftCmd('formatBlock', 'h1')" title="一级标题">H1</button>
+                  <button onclick="execDraftCmd('formatBlock', 'h2')" title="二级标题">H2</button>
+                  <button onclick="execDraftCmd('formatBlock', 'h3')" title="三级标题">H3</button>
+                  <span class="draft-tb-sep"></span>
+                  <button onclick="execDraftCmd('insertUnorderedList')" title="列表">≡</button>
+                  <button onclick="execDraftCmd('insertOrderedList')" title="编号列表">#</button>
+                  <button onclick="execDraftCmd('outdent')" title="减少缩进">←</button>
+                  <button onclick="execDraftCmd('indent')" title="增加缩进">→</button>
+                </div>
+                <div id="draft-editor" class="draft-editor" contenteditable="true"></div>
+              </div>
+            </div>
+          </div>
+          <!-- RIGHT: Sidebar -->
+          <div class="workbench-sidebar">
+            <div class="sidebar-tabs">
+              <button class="sidebar-tab active" data-panel="policy" onclick="switchSidePanel('policy')">政策参考</button>
+              <button class="sidebar-tab" data-panel="notes" onclick="switchSidePanel('notes')">规范</button>
+              <button class="sidebar-tab" data-panel="standards" onclick="switchSidePanel('standards')">标准</button>
+              <button class="sidebar-tab" data-panel="fanwen" onclick="switchSidePanel('fanwen')">范文</button>
+              <button class="sidebar-tab" data-panel="changes" onclick="switchSidePanel('changes')">修改建议</button>
+            </div>
+            <div class="sidebar-panels">
+              <div class="sidebar-panel active" id="panel-policy">
+                <div class="panel-placeholder">根据大纲内容自动检索相关政策文件</div>
+              </div>
+              <div class="sidebar-panel" id="panel-notes">
+                <div class="panel-placeholder">格式规范和用语规范将自动注入生成流程</div>
+              </div>
+              <div class="sidebar-panel" id="panel-standards">
+                <div class="panel-placeholder">相关国家标准引用将自动注入生成流程</div>
+              </div>
+              <div class="sidebar-panel" id="panel-fanwen">
+                <div class="panel-placeholder">同类范文将自动检索并参考</div>
+              </div>
+              <div class="sidebar-panel" id="panel-changes">
+                <div class="panel-placeholder">生成后自动检查格式和用语问题</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- Loading overlay -->
+      <div id="wb-loading-overlay" style="display:none">
         <div class="thinking-state">
           <div class="thinking-spinner"></div>
-          <p>正在根据规范规则和知识库进行智能修改...</p>
-        </div>
-      </div>
-
-      <!-- Step 3: Result -->
-      <div class="wa-step" id="wa-step-result" style="display:none">
-        <div class="wa-result-summary" id="wa-result-summary"></div>
-        <div class="wa-result-body">
-          <div class="wa-result-left">
-            <div class="wa-result-header">
-              <span>修改后文本</span>
-              <button class="btn btn-ghost btn-xs" onclick="copyWaResult()">复制</button>
-            </div>
-            <div class="wa-revised-text" id="wa-revised-text"></div>
-          </div>
-          <div class="wa-result-right">
-            <div class="wa-result-header">
-              <span>修改建议</span>
-            </div>
-            <div class="wa-changes-list" id="wa-changes-list"></div>
-          </div>
-        </div>
-        <div class="wa-result-actions">
-          <button class="btn btn-primary" id="wa-download-btn">导出 Word</button>
-          <button class="btn btn-ghost" onclick="resetWritingAssistant()">重新输入</button>
+          <p id="wb-loading-text">AI 正在生成提纲...</p>
         </div>
       </div>
     </div>
-
-    <!-- Catalog Section -->
-    <div class="catalog-section" id="catalog-section" style="display:none">
-      <h3>规范清单目录</h3>
-      <div id="catalog-content"><p style="color:var(--text-muted);font-size:14px">加载中...</p></div>
-    </div>
-
-    <!-- Results -->
-    <div class="results-layout" id="results-layout">
-      <div class="results-panel" id="results-panel">
-        <div class="results-list" id="results">
-          <div class="empty-state">
-            <div class="empty-icon">
-              <svg viewBox="0 0 80 80" xmlns="http://www.w3.org/2000/svg">
-                <line x1="0" y1="20" x2="80" y2="20" stroke="#D4CEC8" stroke-width="1"/>
-                <line x1="0" y1="40" x2="80" y2="40" stroke="#D4CEC8" stroke-width="1"/>
-                <line x1="0" y1="60" x2="80" y2="60" stroke="#D4CEC8" stroke-width="1"/>
-                <line x1="20" y1="0" x2="20" y2="80" stroke="#D4CEC8" stroke-width="1"/>
-                <line x1="40" y1="0" x2="40" y2="80" stroke="#D4CEC8" stroke-width="1"/>
-                <line x1="60" y1="0" x2="60" y2="80" stroke="#D4CEC8" stroke-width="1"/>
-                <ellipse cx="40" cy="40" rx="30" ry="20" stroke="#C5BFB8" stroke-width="1.2" fill="none"/>
-                <ellipse cx="40" cy="40" rx="22" ry="14" stroke="#C5BFB8" stroke-width="1" fill="none"/>
-                <ellipse cx="40" cy="40" rx="14" ry="8" stroke="#C5BFB8" stroke-width="0.8" fill="none"/>
-                <circle cx="44" cy="36" r="16" stroke="#9C958E" stroke-width="2.5" fill="none"/>
-                <circle cx="44" cy="36" r="16" stroke="#F97316" stroke-width="1" fill="none" opacity="0.4"/>
-                <line x1="55" y1="47" x2="68" y2="60" stroke="#9C958E" stroke-width="3" stroke-linecap="round"/>
-                <line x1="55" y1="47" x2="68" y2="60" stroke="#F97316" stroke-width="1.5" stroke-linecap="round" opacity="0.3"/>
-                <circle cx="44" cy="36" r="2.5" fill="#F97316" opacity="0.8"/>
-              </svg>
-            </div>
-            <p>输入问题开始搜索</p>
-            <p class="empty-sub">系统将自动检索规范数据库中相关的条款</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="preview-panel" id="preview-panel" style="display:none">
-        <div class="preview-header">
-          <div>
-            <div class="preview-doc-title" id="preview-doc-title"></div>
-            <div class="preview-page-info" id="preview-page-info"></div>
-          </div>
-          <div class="preview-controls">
-            <button class="preview-nav-btn" id="preview-prev" title="上一页">‹</button>
-            <button class="preview-nav-btn" id="preview-next" title="下一页">›</button>
-            <button class="preview-close" id="preview-close" title="关闭">✕</button>
-          </div>
-        </div>
-        <div class="preview-image-container" id="preview-image-container">
-          <div class="preview-annot-layer" id="preview-annot-layer">
-            <img id="preview-image" class="preview-image" alt="PDF 页面预览">
-          </div>
-        </div>
-        <div class="preview-text-container" id="preview-text-container" style="display:none">
-          <pre id="preview-text-content"></pre>
-        </div>
-        <div class="preview-footer">
-          <span class="preview-footer-label">跳转到</span>
-          <input type="number" class="preview-page-input" id="preview-page-input" value="1" min="1">
-          <span class="preview-footer-label" id="preview-total-pages">/ 0</span>
-          <button class="preview-go-btn" id="preview-go-btn">跳转</button>
-        </div>
-      </div>
-    </div>
-  </div>
 
   <div class="toast-container" id="toast-container"></div>
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
