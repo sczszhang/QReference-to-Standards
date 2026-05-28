@@ -4,13 +4,13 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTask, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 from app.routers.dependencies import get_current_user
 from app.schemas.schemas import (
     ChangeItem, DraftRequest, DraftResponse, OutlineRequest, OutlineResponse,
-    StandardRef, WritingOptions, WritingRequest, WritingResponse,
+    StandardRef, WritingResponse,
     WritingSessionListItem, WritingSessionResponse,
 )
 from app.services.pdf_text_extractor import extract_text
@@ -220,4 +220,5 @@ async def download_document(
         path=str(output_path),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         filename=f"{session.get('doc_type', '公文')}_稿.docx",
+        background=BackgroundTask(output_path.unlink, missing_ok=True),
     )
