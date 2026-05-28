@@ -1124,8 +1124,15 @@ async function initAdminPage() {
     docTypeSelect.addEventListener('change', function() {
       const isStandard = this.value === '规范';
       document.getElementById('upload-title-label').textContent = isStandard ? '规范名称 *' : '文档名称 *';
-      document.getElementById('upload-code-label').textContent = isStandard ? '规范编号 *' : '文档编号 *';
-      uploadForm.querySelector('input[name="code"]').placeholder = isStandard ? '如：GB/T 7929-2017' : '请输入文档编号';
+      document.getElementById('upload-code-label').textContent = isStandard ? '规范编号 *' : '文档编号';
+      const codeInput = uploadForm.querySelector('input[name="code"]');
+      if (isStandard) {
+        codeInput.required = true;
+        codeInput.placeholder = '如：GB/T 7929-2017';
+      } else {
+        codeInput.required = false;
+        codeInput.placeholder = '可选';
+      }
     });
   }
 
@@ -2647,26 +2654,25 @@ function closeTableEditor() {
 }
 
 // ═══════════════════════════════════════════
+// TAB SWITCHING
+// ═══════════════════════════════════════════
+
+function switchMainTab(tab) {
+  document.querySelectorAll('.tab-bar-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  document.querySelectorAll('.tab-content-section').forEach(section => {
+    section.style.display = section.id === 'tab-' + tab ? '' : 'none';
+  });
+}
+
+// ═══════════════════════════════════════════
 // WRITING ASSISTANT
 // ═══════════════════════════════════════════
 
 let waCurrentTab = 'paste';
 let waSelectedFile = null;
 let waCurrentResult = null;
-
-function toggleWritingAssistant() {
-  const entry = document.getElementById('writing-assistant-entry');
-  const panel = document.getElementById('writing-assistant-panel');
-  if (!entry || !panel) return;
-  const isVisible = panel.style.display !== 'none';
-  if (isVisible) {
-    panel.style.display = 'none';
-    entry.style.display = 'flex';
-  } else {
-    panel.style.display = 'block';
-    entry.style.display = 'none';
-  }
-}
 
 function switchWaTab(tab) {
   waCurrentTab = tab;
