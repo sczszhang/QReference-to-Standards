@@ -287,11 +287,12 @@ class WritingAssistant:
 
             query = f"{doc_type} {title} {' '.join(outline)}"
             policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
+            fanwen = await self._retrieve_by_type(query, "范文", top_k=2)
             standards = await self._retrieve_standards(query)
 
             prompt = self._build_outline_prompt(
                 doc_type, title, issuing_office, recipient, cc, date, attachment,
-                outline, notes, policies, standards,
+                outline, notes, policies, fanwen, standards,
             )
             response_text = await self._call_llm(prompt)
             result = self._parse_outline_response(response_text, outline)
@@ -304,7 +305,7 @@ class WritingAssistant:
     def _build_outline_prompt(
         doc_type: str, title: str, issuing_office: Optional[str], recipient: Optional[str],
         cc: Optional[str], date: Optional[str], attachment: Optional[str],
-        outline: List[str], notes: str, policies: List[dict], standards: List[dict],
+        outline: List[str], notes: str, policies: List[dict], fanwen: List[dict], standards: List[dict],
     ) -> str:
         sections = []
         if notes:
@@ -312,6 +313,9 @@ class WritingAssistant:
         if policies:
             pol_texts = [f"{p.get('doc_code', '')}\n{p.get('text', '')}" for p in policies]
             sections.append(f"【相关政策参考】\n" + "\n---\n".join(pol_texts))
+        if fanwen:
+            fw_texts = [f.get('text', '')[:300] for f in fanwen]
+            sections.append(f"【同类范文参考】\n" + "\n---\n".join(fw_texts))
         if standards:
             std_texts = [f"{s['doc_code']} {s.get('clause_number', '')}\n{s.get('text', '')}" for s in standards[:3]]
             sections.append(f"【相关国家标准】\n" + "\n---\n".join(std_texts))

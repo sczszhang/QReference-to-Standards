@@ -191,7 +191,17 @@ class DocumentIndexer:
             raise ValueError("doc_type must be a non-empty string")
         results = self.search_chunks(query, top_k=top_k * 3)
         filtered = [r for r in results if r.get("doc_type", DEFAULT_DOC_TYPE) == doc_type]
-        return filtered[:top_k]
+        if filtered:
+            return filtered[:top_k]
+        # Fallback: search full documents
+        doc_results = self.search(query, top_k=top_k * 3)
+        filtered_docs = [{
+            "doc_code": r.document_id,
+            "text": r.text,
+            "score": r.score,
+            "doc_type": r.metadata.get("doc_type", DEFAULT_DOC_TYPE),
+        } for r in doc_results if r.metadata.get("doc_type") == doc_type]
+        return filtered_docs[:top_k]
 
     def remove_document_chunks(self, doc_code: str) -> int:
         """移除某文档的所有 chunk 索引。返回删除数量。"""
