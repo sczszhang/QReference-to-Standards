@@ -302,8 +302,9 @@ class WritingAssistant:
 
     @staticmethod
     def _build_outline_prompt(
-        doc_type, title, issuing_office, recipient, cc, date, attachment,
-        outline, notes, policies, standards,
+        doc_type: str, title: str, issuing_office: Optional[str], recipient: Optional[str],
+        cc: Optional[str], date: Optional[str], attachment: Optional[str],
+        outline: List[str], notes: str, policies: List[dict], standards: List[dict],
     ) -> str:
         sections = []
         if notes:
@@ -387,15 +388,23 @@ class WritingAssistant:
 
             sections_text = []
             for i, section in enumerate(outline):
-                section_prompt = self._build_section_prompt(
-                    doc_type, title, issuing_office, recipient, cc, date, attachment,
-                    outline, i, notes, policies, standards,
-                )
-                section_text = await self._call_llm_section(section_prompt)
-                sections_text.append(section_text)
+                try:
+                    section_prompt = self._build_section_prompt(
+                        doc_type, title, issuing_office, recipient, cc, date, attachment,
+                        outline, i, notes, policies, standards,
+                    )
+                    section_text = await self._call_llm_section(section_prompt)
+                    sections_text.append(section_text)
+                except Exception as e:
+                    logger.warning("Section %d generation failed: %s", i, e)
+                    sections_text.append(f"（第{i + 1}节生成失败，请重试）")
 
             full_text = "\n\n".join(sections_text)
-            polished = await self._polish_full_text(full_text, doc_type)
+            try:
+                polished = await self._polish_full_text(full_text, doc_type)
+            except Exception:
+                logger.warning("Polish failed, using unpolished text")
+                polished = full_text
             return {"final_text": polished}
         except Exception as e:
             logger.exception("Draft generation failed")
@@ -403,10 +412,20 @@ class WritingAssistant:
 
     @staticmethod
     def _build_section_prompt(
-        doc_type, title, issuing_office, recipient, cc, date, attachment,
-        outline, section_index, notes, policies, standards,
+        doc_type: str, title: str, issuing_office: Optional[str], recipient: Optional[str],
+        cc: Optional[str], date: Optional[str], attachment: Optional[str],
+        outline: List[str], section_index: int, notes: dict, policies: List[dict], standards: List[dict],
     ) -> str:
         section = outline[section_index]
+
+        notes_text = ""
+        if notes:
+            note_parts = []
+            for key, label in [("doc_type", "文种要求"), ("format", "格式规范"), ("language", "用语规范"), ("errors", "常见错误")]:
+                if notes.get(key):
+                    note_parts.append(f"【{label}】\n{notes[key]}")
+            if note_parts:
+                notes_text = "\n\n".join(note_parts)
 
         pol_refs = ""
         if policies:
@@ -425,6 +444,7 @@ class WritingAssistant:
 当前章节（第{section_index + 1}条）：{section}
 完整提纲：{', '.join(outline)}
 
+{notes_text}
 {pol_refs}
 {std_refs}
 
