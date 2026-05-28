@@ -90,27 +90,22 @@ class WritingAssistant:
         return query
 
     async def _retrieve_standards(self, query: str) -> List[dict]:
-        """Retrieve standard clauses with a 15s timeout to avoid blocking."""
+        """Retrieve standard clauses with an 8s timeout (best-effort)."""
         import asyncio
         loop = asyncio.get_event_loop()
         try:
             results = await asyncio.wait_for(
                 loop.run_in_executor(None, self._sync_retrieve_standards, query),
-                timeout=15.0,
+                timeout=8.0,
             )
             return results
         except asyncio.TimeoutError:
-            logger.warning("Standard retrieval timed out after 15s, skipping")
+            logger.warning("Standard retrieval timed out after 8s, skipping")
             return []
 
     def _sync_retrieve_standards(self, query: str) -> List[dict]:
         results = self.indexer.search_chunks(query, top_k=5)
-        filtered = []
-        for r in results:
-            doc_code = r.get("doc_code", "")
-            if doc_code == "GB/T 9704" or "公文" in doc_code or "公文" in r.get("text", ""):
-                filtered.append(r)
-        return filtered
+        return results
 
     def _build_prompt(
         self,
@@ -170,10 +165,12 @@ class WritingAssistant:
   "revised_text": "修改后的完整公文文本",
   "changes": [
     {{
-      "type": "format|language|logic|content",
+      "type": "format|language|error|structure",
+      "severity": "error|warning|suggestion",
       "original": "原文片段",
-      "suggestion": "修改建议",
-      "reason": "修改原因"
+      "revised": "修改后的片段",
+      "reason": "修改原因",
+      "source": "参考来源，没有则填空字符串"
     }}
   ],
   "referenced_standards": [
@@ -203,7 +200,7 @@ class WritingAssistant:
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0.3,
-                    "max_tokens": 8192,
+                    "max_tokens": 4096,
                     "response_format": {"type": "json_object"},
                 },
             )
@@ -237,8 +234,14 @@ class WritingAssistant:
         for change in parsed.get("changes", []):
             if not isinstance(change, dict):
                 continue
-            if all(k in change for k in ("type", "original", "suggestion", "reason")):
-                result["changes"].append(change)
+            result["changes"].append({
+                "type": change.get("type", "error"),
+                "severity": change.get("severity", "warning"),
+                "original": change.get("original", ""),
+                "revised": change.get("revised", change.get("suggestion", "")),
+                "reason": change.get("reason", ""),
+                "source": change.get("source", ""),
+            })
 
         for std in parsed.get("referenced_standards", []):
             if not isinstance(std, dict):
@@ -265,3 +268,222 @@ class WritingAssistant:
         except (json.JSONDecodeError, OSError):
             logger.exception("Failed to load session %s", session_id)
             return None
+
+    async def generate_outline(
+        self,
+        doc_type: str,
+        title: str,
+        issuing_office: Optional[str],
+        recipient: Optional[str],
+        cc: Optional[str],
+        date: Optional[str],
+        attachment: Optional[str],
+        outline: List[str],
+    ) -> dict:
+        if not config.DEEPSEEK_API_KEY:
+            return {"outline": outline, "suggestions": [], "fallback_message": "[AI 功能未配置]"}
+
+        try:
+            notes = self.note_loader.load_doc_type_section(doc_type)
+
+            query = f"{doc_type} {title} {' '.join(outline)}"
+            policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
+            standards = await self._retrieve_standards(query)
+
+            prompt = self._build_outline_prompt(
+                doc_type, title, issuing_office, recipient, cc, date, attachment,
+                outline, notes, policies, standards,
+            )
+            response_text = await self._call_llm(prompt)
+            result = self._parse_outline_response(response_text, outline)
+            return result
+        except Exception as e:
+            logger.exception("Outline generation failed")
+            return {"outline": outline, "suggestions": [], "error": str(e)}
+
+    @staticmethod
+    def _build_outline_prompt(
+        doc_type, title, issuing_office, recipient, cc, date, attachment,
+        outline, notes, policies, standards,
+    ) -> str:
+        sections = []
+        if notes:
+            sections.append(f"【文种写作要求】\n{notes}")
+        if policies:
+            pol_texts = [f"{p.get('doc_code', '')}\n{p.get('text', '')}" for p in policies]
+            sections.append(f"【相关政策参考】\n" + "\n---\n".join(pol_texts))
+        if standards:
+            std_texts = [f"{s['doc_code']} {s.get('clause_number', '')}\n{s.get('text', '')}" for s in standards[:3]]
+            sections.append(f"【相关国家标准】\n" + "\n---\n".join(std_texts))
+
+        notes_block = "\n\n".join(sections)
+
+        user_info = []
+        if issuing_office: user_info.append(f"发文单位：{issuing_office}")
+        if recipient: user_info.append(f"主送机关：{recipient}")
+        if cc: user_info.append(f"抄送机关：{cc}")
+        if date: user_info.append(f"日期：{date}")
+        if attachment: user_info.append(f"附件说明：{attachment}")
+        user_info_str = "\n".join(user_info)
+
+        outline_str = "\n".join(f"- {p}" for p in outline)
+
+        prompt = f"""你是一个党政机关公文写作专家。请根据以下信息优化公文提纲。
+
+{notes_block}
+
+---
+文种：{doc_type}
+标题：{title}
+{user_info_str}
+
+用户初步提纲：
+{outline_str}
+
+请输出 JSON，格式如下：
+{{
+  "outline": ["优化后的提纲条目1", "优化后的提纲条目2", ...],
+  "suggestions": ["写作要点提示1", "写作要点提示2", ...]
+}}
+
+要求：
+1. 保持提纲条目数量与用户输入大致相同
+2. 每条提纲包含写作要点提示
+3. 确保逻辑层次合理
+4. 结合政策文件和标准要求补充必要内容
+"""
+        return prompt
+
+    @staticmethod
+    def _parse_outline_response(response_text: str, original_outline: List[str]) -> dict:
+        try:
+            parsed = json.loads(response_text)
+            return {
+                "outline": parsed.get("outline", original_outline),
+                "suggestions": parsed.get("suggestions", []),
+            }
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse outline response as JSON")
+            return {"outline": original_outline, "suggestions": []}
+
+    async def generate_draft(
+        self,
+        doc_type: str,
+        title: str,
+        issuing_office: Optional[str],
+        recipient: Optional[str],
+        cc: Optional[str],
+        date: Optional[str],
+        attachment: Optional[str],
+        outline: List[str],
+    ) -> dict:
+        if not config.DEEPSEEK_API_KEY:
+            return {"final_text": "", "error": "[AI 功能未配置]"}
+
+        try:
+            notes = self.note_loader.load_notes_for_options(doc_type, {"check_format": True, "check_language": True, "check_errors": True})
+            query = f"{doc_type} {title}"
+            policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
+            standards = await self._retrieve_standards(query)
+
+            sections_text = []
+            for i, section in enumerate(outline):
+                section_prompt = self._build_section_prompt(
+                    doc_type, title, issuing_office, recipient, cc, date, attachment,
+                    outline, i, notes, policies, standards,
+                )
+                section_text = await self._call_llm_section(section_prompt)
+                sections_text.append(section_text)
+
+            full_text = "\n\n".join(sections_text)
+            polished = await self._polish_full_text(full_text, doc_type)
+            return {"final_text": polished}
+        except Exception as e:
+            logger.exception("Draft generation failed")
+            return {"final_text": "", "error": str(e)}
+
+    @staticmethod
+    def _build_section_prompt(
+        doc_type, title, issuing_office, recipient, cc, date, attachment,
+        outline, section_index, notes, policies, standards,
+    ) -> str:
+        section = outline[section_index]
+
+        pol_refs = ""
+        if policies:
+            refs = [f"- {p.get('doc_code', '')}: {p.get('text', '')[:200]}" for p in policies[:2]]
+            pol_refs = "相关政策参考：\n" + "\n".join(refs)
+
+        std_refs = ""
+        if standards:
+            refs = [f"- {s['doc_code']} {s.get('clause_number', '')}: {s.get('text', '')[:200]}" for s in standards[:3]]
+            std_refs = "相关标准条款：\n" + "\n".join(refs)
+
+        return f"""你是一个党政机关公文写作专家。请根据以下信息撰写公文的一部分。
+
+文种：{doc_type}
+标题：{title}
+当前章节（第{section_index + 1}条）：{section}
+完整提纲：{', '.join(outline)}
+
+{pol_refs}
+{std_refs}
+
+请只撰写当前章节的内容，不要写入其他章节。
+使用正式的公文语言，符合{doc_type}的文种要求。
+直接输出正文内容，不要加章节标题之外的格式标记。
+"""
+
+    async def _call_llm_section(self, prompt: str) -> str:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"{config.DEEPSEEK_BASE_URL}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": config.DEEPSEEK_MODEL,
+                    "messages": [
+                        {"role": "system", "content": "你是一个党政机关公文写作专家。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 4096,
+                },
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"DeepSeek API returned {response.status_code}: {response.text[:500]}")
+            data = response.json()
+            return data["choices"][0]["message"]["content"] or ""
+
+    async def _polish_full_text(self, text: str, doc_type: str) -> str:
+        prompt = f"""你是一个党政机关公文写作专家。请对以下{doc_type}全文进行通顺润色，检查逻辑连贯性。
+要求：
+1. 保持原有内容和结构不变
+2. 修正不通顺的语句
+3. 确保段落之间过渡自然
+4. 统一术语和表述风格
+
+全文：
+{text}
+
+请直接输出润色后的完整文本，不要加任何额外说明。"""
+        return await self._call_llm_section(prompt)
+
+    async def _retrieve_by_type(self, query: str, doc_type: str, top_k: int = 3) -> List[dict]:
+        """Retrieve documents filtered by type."""
+        import asyncio
+        loop = asyncio.get_event_loop()
+        try:
+            results = await asyncio.wait_for(
+                loop.run_in_executor(None, self._sync_retrieve_by_type, query, doc_type, top_k),
+                timeout=8.0,
+            )
+            return results
+        except asyncio.TimeoutError:
+            logger.warning("Type retrieval timed out for %s", doc_type)
+            return []
+
+    def _sync_retrieve_by_type(self, query: str, doc_type: str, top_k: int) -> List[dict]:
+        return self.indexer.search_by_type(query, doc_type, top_k=top_k)
