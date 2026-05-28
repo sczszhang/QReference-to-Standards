@@ -47,13 +47,14 @@ class DocumentIndexer:
             self._collection = self._client.collection("standards")
         return self._client, self._collection
 
-    def index_document(self, code: str, md_path: Path, metadata: dict = None):
+    def index_document(self, code: str, md_path: Path, metadata: dict = None, doc_type: str = "规范"):
         """将 Markdown 文件加入 QMD 索引。"""
         try:
             client, collection = self._ensure_client()
             markdown = md_path.read_text(encoding="utf-8")
             meta = metadata or {}
             meta["code"] = code
+            meta["doc_type"] = doc_type
 
             collection.add_document(
                 document_id=code,
@@ -107,7 +108,7 @@ class DocumentIndexer:
             logger.exception("Failed to remove documents with prefix %s", prefix)
             return 0
 
-    def index_chunks(self, chunks: List[dict], doc_code: str):
+    def index_chunks(self, chunks: List[dict], doc_code: str, doc_type: str = "规范"):
         """将 chunk 列表批量加入 QMD 索引。每个 chunk 作为独立 QMD document。"""
         try:
             client, collection = self._ensure_client()
@@ -118,6 +119,7 @@ class DocumentIndexer:
                     markdown=chunk["text"],
                     metadata={
                         "doc_code": doc_code,
+                        "doc_type": doc_type,
                         "chunk_id": chunk["chunk_id"],
                         "clause_number": chunk.get("clause_number", ""),
                         "clause_title": chunk.get("clause_title", ""),
@@ -137,11 +139,12 @@ class DocumentIndexer:
         """混合搜索，返回 chunk 级别的结果。"""
         import re as _re
         # Sanitize query for FTS5: remove characters that cause syntax errors
-        safe_query = _re.sub(r'[?*"\-+#]', ' ', query)
+        safe_query = _re.sub(r'[?*"\-+#:]', ' ', query)
         safe_query = _re.sub(r'\b(AND|OR|NOT)\b', ' ', safe_query, flags=_re.IGNORECASE)
         safe_query = ' '.join(safe_query.split())  # normalize whitespace
         if not safe_query:
-            safe_query = query  # fallback to original if sanitized to empty
+            # remove FTS5 metacharacters from original as last resort
+            safe_query = _re.sub(r'[?*"\-+#:()^]', ' ', query).strip() or query
 
         try:
             client, collection = self._ensure_client()
@@ -164,6 +167,7 @@ class DocumentIndexer:
                 chunks.append({
                     "chunk_id": chunk_id,
                     "doc_code": doc_code,
+                    "doc_type": meta.get("doc_type", "规范"),
                     "clause_number": meta.get("clause_number", ""),
                     "clause_title": meta.get("clause_title", ""),
                     "section_path": meta.get("section_path", ""),
@@ -178,6 +182,12 @@ class DocumentIndexer:
         except Exception:
             logger.exception("QMD chunk search failed for query: %s", query)
             return []
+
+    def search_by_type(self, query: str, doc_type: str, top_k: int = 5) -> List[dict]:
+        """Search chunks filtered by doc_type. Post-filters QMD results by metadata."""
+        results = self.search_chunks(query, top_k=top_k * 3)  # fetch more for filtering
+        filtered = [r for r in results if r.get("doc_type", "规范") == doc_type]
+        return filtered[:top_k]
 
     def remove_document_chunks(self, doc_code: str) -> int:
         """移除某文档的所有 chunk 索引。返回删除数量。"""
