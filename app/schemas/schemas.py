@@ -222,6 +222,19 @@ class WritingSessionListItem(BaseModel):
     updated_at: str
 
 
+class OutlineResponse(BaseModel):
+    outline: List[str]
+    suggestions: List[str] = []
+    session_id: Optional[str] = None
+    fallback_message: Optional[str] = None
+
+
+class DraftResponse(BaseModel):
+    session_id: str
+    final_text: str
+    error: Optional[str] = None
+
+
 # ── Document Writing Assistant ──
 
 class WritingOptions(BaseModel):
