@@ -99,6 +99,8 @@ class DocumentResponse(BaseModel):
     pages_md: Optional[str] = None        # JSON array of per-page markdown
     pages_reviewed: int = 0
     doc_type: Optional[str] = None
+    clause_count: int = 0
+    chunk_count: int = 0
 
 
 class DocumentListResponse(BaseModel):
@@ -213,6 +215,53 @@ class WritingSessionResponse(BaseModel):
     updated_at: str
 
 
+class ChangeItem(BaseModel):
+    type: str = Field(..., pattern=r"^(format|language|error|structure)$")
+    severity: str = Field(..., pattern=r"^(error|warning|suggestion)$")
+    original: str
+    revised: str
+    reason: str
+    source: str
+
+
+class ChatRequest(BaseModel):
+    session_id: Optional[str] = None
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+class CollectedInfo(BaseModel):
+    doc_type: Optional[str] = None
+    topic: Optional[str] = None
+    purpose: Optional[str] = None
+    key_points: List[str] = []
+    issuing_office: Optional[str] = None
+    recipient: Optional[str] = None
+    cc: Optional[str] = None
+    date: Optional[str] = None
+    attachment: Optional[str] = None
+    tone: Optional[str] = None
+    word_count: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class ChatResponse(BaseModel):
+    session_id: str
+    reply: str
+    state: str = "chatting"  # chatting | outline | draft
+    outline: List[str] = []
+    collected_info: CollectedInfo = Field(default_factory=CollectedInfo)
+
+
+class PolishRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=10000)
+    scope: str = Field(default="selection", pattern=r"^(selection|full)$")
+
+
+class PolishResponse(BaseModel):
+    polished_text: str
+    changes: List[ChangeItem] = []
+
+
 class WritingSessionListItem(BaseModel):
     session_id: str
     title: str
@@ -254,15 +303,6 @@ class WritingRequest(BaseModel):
         if self.input_method == "paste" and not self.input_text:
             raise ValueError("input_text is required when input_method is 'paste'")
         return self
-
-
-class ChangeItem(BaseModel):
-    type: str = Field(..., pattern=r"^(format|language|error|structure)$")
-    severity: str = Field(..., pattern=r"^(error|warning|suggestion)$")
-    original: str
-    revised: str
-    reason: str
-    source: str
 
 
 class StandardRef(BaseModel):
