@@ -21,7 +21,10 @@ class WritingSessionManager:
                        recipient: Optional[str] = None,
                        cc: Optional[str] = None,
                        date: Optional[str] = None,
-                       attachment: Optional[str] = None) -> dict:
+                       attachment: Optional[str] = None,
+                       messages: Optional[List[dict]] = None,
+                       collected_info: Optional[dict] = None,
+                       state: str = "chatting") -> dict:
         session_id = str(uuid.uuid4())
         now = datetime.now().isoformat()
         session = {
@@ -37,6 +40,9 @@ class WritingSessionManager:
             "final_text": "",
             "history": [],
             "status": "outline",
+            "messages": messages if messages is not None else [],
+            "collected_info": collected_info if collected_info is not None else {},
+            "state": state,
             "created_at": now,
             "updated_at": now,
         }
@@ -87,6 +93,33 @@ class WritingSessionManager:
             path.unlink()
             return True
         return False
+
+    def add_message(self, session_id: str, role: str, content: str) -> Optional[dict]:
+        session = self.get_session(session_id)
+        if not session:
+            return None
+        session["messages"].append({"role": role, "content": content})
+        session["updated_at"] = datetime.now().isoformat()
+        self._save(session_id, session)
+        return session
+
+    def update_collected_info(self, session_id: str, info: dict) -> Optional[dict]:
+        session = self.get_session(session_id)
+        if not session:
+            return None
+        session["collected_info"].update(info)
+        session["updated_at"] = datetime.now().isoformat()
+        self._save(session_id, session)
+        return session
+
+    def update_state(self, session_id: str, state: str) -> Optional[dict]:
+        session = self.get_session(session_id)
+        if not session:
+            return None
+        session["state"] = state
+        session["updated_at"] = datetime.now().isoformat()
+        self._save(session_id, session)
+        return session
 
     def _save(self, session_id: str, data: dict) -> None:
         path = SESSIONS_DIR / f"{session_id}.json"
