@@ -10,7 +10,9 @@ from fastapi.responses import FileResponse
 
 from app.routers.dependencies import get_current_user
 from app.schemas.schemas import (
-    ChangeItem, DraftRequest, DraftResponse, OutlineRequest, OutlineResponse,
+    ChangeItem, ChatRequest, ChatResponse, CollectedInfo,
+    DraftRequest, DraftResponse, OutlineRequest, OutlineResponse,
+    PolishRequest, PolishResponse,
     StandardRef, WritingResponse,
     WritingSessionListItem, WritingSessionResponse,
 )
@@ -222,4 +224,138 @@ async def download_document(
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         filename=f"{session.get('doc_type', '公文')}_稿.docx",
         background=BackgroundTask(output_path.unlink, missing_ok=True),
+    )
+
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat(
+    req: ChatRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Send a message in the writing chat. Creates a new session if no session_id."""
+    if req.session_id:
+        session = session_manager.get_session(req.session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+    else:
+        session = session_manager.create_session()
+
+    session_id = session["session_id"]
+
+    # Add user message
+    session_manager.add_message(session_id, "user", req.message)
+    session = session_manager.get_session(session_id)
+
+    # Get AI reply
+    result = await writing_assistant.chat_and_collect(
+        messages=session["messages"],
+        collected_info=session.get("collected_info", {}),
+    )
+
+    # Update collected info
+    session_manager.update_collected_info(session_id, result["collected_info"])
+
+    # Add assistant message
+    session_manager.add_message(session_id, "assistant", result["reply"])
+
+    # Check if ready for outline
+    outline = []
+    state = "chatting"
+    if result["is_ready"]:
+        outline_result = await writing_assistant.generate_outline_from_chat(
+            result["collected_info"]
+        )
+        outline = outline_result.get("outline", [])
+        session_manager.update_session(session_id, {
+            "outline": outline,
+            "state": "outline",
+        })
+        state = "outline"
+
+    session = session_manager.get_session(session_id)
+    return ChatResponse(
+        session_id=session_id,
+        reply=result["reply"],
+        state=state,
+        outline=outline,
+        collected_info=CollectedInfo(**session.get("collected_info", {})),
+    )
+
+
+@router.get("/chat/{session_id}", response_model=WritingSessionResponse)
+async def get_chat_session(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """Get a chat session with full state."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    return WritingSessionResponse(
+        session_id=session["session_id"],
+        doc_type=session.get("collected_info", {}).get("doc_type", session.get("doc_type", "")),
+        title=session.get("collected_info", {}).get("topic", session.get("title", "")),
+        status=session.get("state", "chatting"),
+        outline=session.get("outline", []),
+        final_text=session.get("final_text", ""),
+        history=session.get("messages", []),
+        created_at=session.get("created_at", ""),
+        updated_at=session.get("updated_at", ""),
+    )
+
+
+@router.post("/chat/{session_id}/confirm-outline", response_model=DraftResponse)
+async def confirm_outline_and_generate(
+    session_id: str,
+    req: DraftRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Confirm outline and generate full draft."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    collected = session.get("collected_info", {})
+
+    result = await writing_assistant.generate_draft(
+        doc_type=collected.get("doc_type", session.get("doc_type", "")),
+        title=collected.get("topic", session.get("title", "")),
+        issuing_office=collected.get("issuing_office"),
+        recipient=collected.get("recipient"),
+        cc=collected.get("cc"),
+        date=collected.get("date"),
+        attachment=collected.get("attachment"),
+        outline=req.outline,
+    )
+
+    session_manager.update_session(session_id, {
+        "outline": req.outline,
+        "final_text": result.get("final_text", ""),
+        "state": "draft",
+    })
+
+    return DraftResponse(
+        session_id=session_id,
+        final_text=result.get("final_text", ""),
+        error=result.get("error"),
+    )
+
+
+@router.post("/chat/{session_id}/polish", response_model=PolishResponse)
+async def polish_draft_text(
+    session_id: str,
+    req: PolishRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Polish selected text or full draft."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    result = await writing_assistant.polish_text(req.text, req.scope)
+
+    return PolishResponse(
+        polished_text=result["polished_text"],
+        changes=[ChangeItem(**c) for c in result.get("changes", [])],
     )

@@ -153,3 +153,124 @@ def test_download_not_found(client, user_token):
             headers={"Authorization": f"Bearer {user_token}"},
         )
     assert resp.status_code == 404
+
+
+def test_chat_create_session(client, user_token):
+    """POST /api/writing/chat without session_id creates new session."""
+    with patch.object(WritingAssistant, "chat_and_collect", return_value={
+        "reply": "明白了，请问是什么主题？",
+        "collected_info": {"doc_type": "通知"},
+        "is_ready": False,
+        "missing_critical": ["topic"],
+    }):
+        resp = client.post(
+            "/api/writing/chat",
+            json={"message": "我想写一个通知"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["reply"] == "明白了，请问是什么主题？"
+    assert data["state"] == "chatting"
+    assert "session_id" in data
+
+
+def test_chat_with_session_id(client, user_token):
+    """POST /api/writing/chat with existing session_id."""
+    with patch.object(WritingAssistant, "chat_and_collect", return_value={
+        "reply": "主题是什么？",
+        "collected_info": {},
+        "is_ready": False,
+        "missing_critical": [],
+    }):
+        resp1 = client.post(
+            "/api/writing/chat",
+            json={"message": "hello"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+    session_id = resp1.json()["session_id"]
+
+    with patch.object(WritingAssistant, "chat_and_collect", return_value={
+        "reply": "信息已收集完",
+        "collected_info": {"doc_type": "通知", "topic": "安全检查"},
+        "is_ready": True,
+        "missing_critical": [],
+    }):
+        with patch.object(WritingAssistant, "generate_outline_from_chat", return_value={
+            "outline": ["一、背景", "二、要求"],
+            "suggestions": ["注意格式"],
+        }):
+            resp2 = client.post(
+                "/api/writing/chat",
+                json={"session_id": session_id, "message": "关于安全检查的通知"},
+                headers={"Authorization": f"Bearer {user_token}"},
+            )
+    assert resp2.status_code == 200
+    data = resp2.json()
+    assert data["state"] == "outline"
+    assert len(data["outline"]) == 2
+
+
+def test_chat_session_not_found(client, user_token):
+    """POST with invalid session_id returns 404."""
+    resp = client.post(
+        "/api/writing/chat",
+        json={"session_id": "nonexistent", "message": "test"},
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    assert resp.status_code == 404
+
+
+def test_get_chat_session(client, user_token):
+    """GET /api/writing/chat/{id} returns session state."""
+    with patch.object(WritingAssistant, "chat_and_collect", return_value={
+        "reply": "hi",
+        "collected_info": {"doc_type": "通知"},
+        "is_ready": False,
+        "missing_critical": [],
+    }):
+        resp1 = client.post(
+            "/api/writing/chat",
+            json={"message": "hello"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+    session_id = resp1.json()["session_id"]
+
+    resp2 = client.get(
+        f"/api/writing/chat/{session_id}",
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    assert resp2.status_code == 200
+    data = resp2.json()
+    assert data["session_id"] == session_id
+    assert data["status"] == "chatting"
+
+
+def test_polish_endpoint(client, user_token):
+    """POST /api/writing/chat/{id}/polish returns polished text."""
+    with patch.object(WritingAssistant, "chat_and_collect", return_value={
+        "reply": "hi",
+        "collected_info": {},
+        "is_ready": False,
+        "missing_critical": [],
+    }):
+        resp1 = client.post(
+            "/api/writing/chat",
+            json={"message": "hello"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+    session_id = resp1.json()["session_id"]
+
+    with patch.object(WritingAssistant, "polish_text", return_value={
+        "polished_text": "润色后文本",
+        "changes": [{"type": "language", "severity": "suggestion", "original": "原文", "revised": "修改后", "reason": "规范用语", "source": ""}],
+    }):
+        resp2 = client.post(
+            f"/api/writing/chat/{session_id}/polish",
+            json={"text": "原文", "scope": "selection"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+    assert resp2.status_code == 200
+    data = resp2.json()
+    assert data["polished_text"] == "润色后文本"
+    assert len(data["changes"]) == 1

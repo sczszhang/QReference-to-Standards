@@ -16,7 +16,7 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 class WritingSessionManager:
     """Manages writing sessions as JSON files."""
 
-    def create_session(self, doc_type: str, title: str, outline: List[str],
+    def create_session(self, doc_type: str = "", title: str = "", outline: Optional[List[str]] = None,
                        issuing_office: Optional[str] = None,
                        recipient: Optional[str] = None,
                        cc: Optional[str] = None,
@@ -36,7 +36,7 @@ class WritingSessionManager:
             "cc": cc,
             "date": date,
             "attachment": attachment,
-            "outline": outline,
+            "outline": outline if outline is not None else [],
             "final_text": "",
             "history": [],
             "status": "outline",
