@@ -611,6 +611,50 @@ P3-可选: 语气风格、字数要求、特殊注意事项
                 "missing_critical": [],
             }
 
+    async def polish_text(self, text: str, scope: str = "selection") -> dict:
+        if not config.DEEPSEEK_API_KEY:
+            return {
+                "polished_text": text,
+                "changes": [],
+                "fallback_message": "[AI 功能未配置]",
+            }
+
+        scope_desc = "选中的段落" if scope == "selection" else "全文"
+        prompt = f"""你是一个党政机关公文写作专家。请对以下{scope_desc}进行润色。
+
+要求：
+1. 修正不通顺的语句和错别字
+2. 确保用语规范、符合公文风格
+3. 保持原有意思不变
+4. 对于每处修改，说明修改原因
+
+原文：
+{text}
+
+请输出 JSON，格式如下：
+{{
+  "polished_text": "润色后的完整文本",
+  "changes": [
+    {{
+      "type": "language",
+      "original": "原文片段",
+      "revised": "修改后",
+      "reason": "修改原因"
+    }}
+  ]
+}}"""
+
+        try:
+            response_text = await self._call_llm(prompt)
+            parsed = json.loads(response_text)
+            return {
+                "polished_text": parsed.get("polished_text", text),
+                "changes": parsed.get("changes", []),
+            }
+        except Exception as e:
+            logger.exception("Polish text failed")
+            return {"polished_text": text, "changes": [], "error": str(e)}
+
     async def generate_outline_from_chat(self, collected_info: dict) -> dict:
         if not config.DEEPSEEK_API_KEY:
             return {"outline": [], "suggestions": [], "fallback_message": "[AI 功能未配置]"}

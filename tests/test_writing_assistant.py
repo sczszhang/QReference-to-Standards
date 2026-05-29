@@ -301,3 +301,38 @@ class TestChatAndCollect:
                 collected_info={},
             )
         assert "未配置" in result["reply"]
+
+
+@pytest.mark.asyncio
+class TestPolishText:
+    async def test_polish_returns_revised_text(self, assistant):
+        mock_result = {
+            "polished_text": "请各单位认真贯彻执行。",
+            "changes": [
+                {
+                    "type": "language",
+                    "original": "请各单位认真执行",
+                    "revised": "请各单位认真贯彻执行",
+                    "reason": "公文常用表述",
+                }
+            ],
+        }
+        with patch("httpx.AsyncClient.post") as mock_post:
+            mock_resp = Mock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {
+                "choices": [{"message": {"content": json.dumps(mock_result)}}]
+            }
+            mock_post.return_value = mock_resp
+
+            result = await assistant.polish_text("请各单位认真执行")
+
+        assert result["polished_text"] == "请各单位认真贯彻执行。"
+        assert len(result["changes"]) == 1
+        assert result["changes"][0]["original"] == "请各单位认真执行"
+
+    async def test_polish_fallback_when_no_api_key(self, assistant):
+        with patch("app.services.writing_assistant.config.DEEPSEEK_API_KEY", None):
+            result = await assistant.polish_text("test")
+        assert result["polished_text"] == "test"
+        assert "未配置" in result.get("fallback_message", "")
