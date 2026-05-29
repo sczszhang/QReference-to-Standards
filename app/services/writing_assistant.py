@@ -510,3 +510,177 @@ class WritingAssistant:
 
     def _sync_retrieve_by_type(self, query: str, doc_type: str, top_k: int) -> List[dict]:
         return self.indexer.search_by_type(query, doc_type, top_k=top_k)
+
+    # ── Guided chat methods ──
+
+    CHAT_SYSTEM_PROMPT = """你是党政机关公文写作引导助手。通过对话帮助用户明确写作需求。
+
+【收集目标】（按优先级）：
+P0-必收: 文种、主题
+P1-重要: 写作目的、核心内容要点
+P2-条件: 发文单位、主送机关、抄送机关、日期、附件说明（仅正式公文）
+P3-可选: 语气风格、字数要求、特殊注意事项
+
+【当前已收集】：
+{collected_info}
+
+【回复规则】：
+1. 每次只问一个问题，语言自然口语化
+2. 不要罗列清单式提问
+3. 用户回答丰富时主动推进到下一个问题
+4. 信息足够生成提纲时 is_ready 设为 true
+5. 不要在回复中暴露 JSON 结构，只输出自然语言
+
+【输出格式】（严格 JSON）：
+{{
+  "reply": "给用户的自然语言回复",
+  "collected_info": {{更新后的结构化信息}},
+  "is_ready": false,
+  "missing_critical": []
+}}
+
+正式公文文种包括：通知、报告、请示、函、纪要、通报、批复、意见。
+其他如工作总结、工作方案、计划等不属于正式公文，不需要收集发文单位等格式信息。"""
+
+    def _build_chat_prompt(self, collected_info: dict, messages: List[dict]) -> str:
+        info_str = json.dumps(collected_info, ensure_ascii=False, indent=2) if collected_info else "{}"
+        return self.CHAT_SYSTEM_PROMPT.format(collected_info=info_str)
+
+    async def chat_and_collect(self, messages: List[dict], collected_info: dict) -> dict:
+        if not config.DEEPSEEK_API_KEY:
+            return {
+                "reply": "AI 功能未配置，请在环境变量中设置 DEEPSEEK_API_KEY。",
+                "collected_info": collected_info,
+                "is_ready": False,
+                "missing_critical": ["doc_type", "topic"],
+            }
+
+        system_prompt = self._build_chat_prompt(collected_info, messages)
+        api_messages = [{"role": "system", "content": system_prompt}]
+        for msg in messages:
+            api_messages.append({"role": msg["role"], "content": msg["content"]})
+
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.post(
+                    f"{config.DEEPSEEK_BASE_URL}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": config.DEEPSEEK_MODEL,
+                        "messages": api_messages,
+                        "temperature": 0.5,
+                        "max_tokens": 2048,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+            if response.status_code != 200:
+                logger.warning("Chat API returned %s: %s", response.status_code, response.text[:500])
+                return {
+                    "reply": "服务暂时不可用，请稍后重试。",
+                    "collected_info": collected_info,
+                    "is_ready": False,
+                    "missing_critical": [],
+                }
+
+            data = response.json()
+            content = data["choices"][0]["message"]["content"] or "{}"
+            parsed = json.loads(content)
+            return {
+                "reply": parsed.get("reply", "请继续描述您的需求。"),
+                "collected_info": parsed.get("collected_info", collected_info),
+                "is_ready": parsed.get("is_ready", False),
+                "missing_critical": parsed.get("missing_critical", []),
+            }
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse chat response as JSON")
+            return {
+                "reply": "明白了，请继续。",
+                "collected_info": collected_info,
+                "is_ready": False,
+                "missing_critical": [],
+            }
+        except Exception:
+            logger.exception("Chat and collect failed")
+            return {
+                "reply": "处理出错，请重试。",
+                "collected_info": collected_info,
+                "is_ready": False,
+                "missing_critical": [],
+            }
+
+    async def generate_outline_from_chat(self, collected_info: dict) -> dict:
+        if not config.DEEPSEEK_API_KEY:
+            return {"outline": [], "suggestions": [], "fallback_message": "[AI 功能未配置]"}
+
+        try:
+            doc_type = collected_info.get("doc_type", "")
+            topic = collected_info.get("topic", "")
+            notes = self.note_loader.load_doc_type_section(doc_type) if doc_type else ""
+
+            query = f"{doc_type} {topic}"
+            policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
+            fanwen = await self._retrieve_by_type(query, "范文", top_k=2)
+            standards = await self._retrieve_standards(query)
+
+            sections = []
+            if notes:
+                sections.append(f"【文种写作要求】\n{notes}")
+            if policies:
+                pol_texts = [f"{p.get('doc_code', '')}\n{p.get('text', '')}" for p in policies]
+                sections.append(f"【相关政策参考】\n" + "\n---\n".join(pol_texts))
+            if fanwen:
+                fw_texts = [f.get('text', '')[:300] for f in fanwen]
+                sections.append(f"【同类范文参考】\n" + "\n---\n".join(fw_texts))
+            if standards:
+                std_texts = [f"{s['doc_code']} {s.get('clause_number', '')}\n{s.get('text', '')}" for s in standards[:3]]
+                sections.append(f"【相关国家标准】\n" + "\n---\n".join(std_texts))
+
+            notes_block = "\n\n".join(sections)
+
+            info_lines = []
+            for key, label in [
+                ("doc_type", "文种"), ("topic", "主题"), ("purpose", "写作目的"),
+                ("key_points", "核心内容要点"), ("issuing_office", "发文单位"),
+                ("recipient", "主送机关"), ("cc", "抄送机关"),
+                ("date", "日期"), ("attachment", "附件说明"),
+                ("tone", "语气风格"), ("word_count", "字数要求"), ("notes", "特殊要求"),
+            ]:
+                val = collected_info.get(key)
+                if val:
+                    if isinstance(val, list):
+                        info_lines.append(f"{label}：{', '.join(val)}")
+                    else:
+                        info_lines.append(f"{label}：{val}")
+            info_str = "\n".join(info_lines)
+
+            prompt = f"""你是一个党政机关公文写作专家。请根据以下信息生成公文提纲。
+
+{notes_block}
+
+---
+{info_str}
+
+请输出 JSON，格式如下：
+{{
+  "outline": ["提纲条目1", "提纲条目2", ...],
+  "suggestions": ["写作要点提示1", "写作要点提示2", ...]
+}}
+
+要求：
+1. 提纲条目数量适中（4-8条）
+2. 逻辑层次清晰
+3. 结合政策文件和标准要求补充必要内容
+"""
+
+            response_text = await self._call_llm(prompt)
+            parsed = json.loads(response_text)
+            return {
+                "outline": parsed.get("outline", []),
+                "suggestions": parsed.get("suggestions", []),
+            }
+        except Exception:
+            logger.exception("Outline from chat failed")
+            return {"outline": [], "suggestions": [], "error": "Outline generation failed"}

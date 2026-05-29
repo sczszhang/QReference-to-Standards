@@ -244,3 +244,60 @@ class TestPasteFiltersFormatChanges:
         assert len(format_changes) == 0
         language_changes = [c for c in result["changes"] if c["type"] == "language"]
         assert len(language_changes) == 1
+
+
+@pytest.mark.asyncio
+class TestChatAndCollect:
+    async def test_chat_returns_reply_and_collected_info(self, assistant):
+        mock_response = {
+            "reply": "明白了，请问是什么主题？",
+            "collected_info": {"doc_type": "通知"},
+            "is_ready": False,
+            "missing_critical": ["topic"],
+        }
+        with patch("httpx.AsyncClient.post") as mock_post:
+            mock_resp = Mock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {
+                "choices": [{"message": {"content": json.dumps(mock_response)}}]
+            }
+            mock_post.return_value = mock_resp
+
+            result = await assistant.chat_and_collect(
+                messages=[{"role": "user", "content": "我想写一个通知"}],
+                collected_info={},
+            )
+
+        assert result["reply"] == "明白了，请问是什么主题？"
+        assert result["collected_info"]["doc_type"] == "通知"
+        assert result["is_ready"] is False
+
+    async def test_chat_ready_when_info_complete(self, assistant):
+        mock_response = {
+            "reply": "信息已收集完整，正在生成提纲...",
+            "collected_info": {"doc_type": "通知", "topic": "安全检查"},
+            "is_ready": True,
+            "missing_critical": [],
+        }
+        with patch("httpx.AsyncClient.post") as mock_post:
+            mock_resp = Mock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {
+                "choices": [{"message": {"content": json.dumps(mock_response)}}]
+            }
+            mock_post.return_value = mock_resp
+
+            result = await assistant.chat_and_collect(
+                messages=[{"role": "user", "content": "写个安全检查通知"}],
+                collected_info={"doc_type": "通知", "topic": "安全检查"},
+            )
+
+        assert result["is_ready"] is True
+
+    async def test_chat_fallback_when_no_api_key(self, assistant):
+        with patch("app.services.writing_assistant.config.DEEPSEEK_API_KEY", None):
+            result = await assistant.chat_and_collect(
+                messages=[{"role": "user", "content": "test"}],
+                collected_info={},
+            )
+        assert "未配置" in result["reply"]
