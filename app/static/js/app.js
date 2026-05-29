@@ -93,9 +93,10 @@ const API = {
     }
     return data;
   },
-  async uploadBatch(files) {
+  async uploadBatch(files, docType) {
     const formData = new FormData();
     for (const f of files) formData.append('files', f);
+    if (docType) formData.append('doc_type', docType);
     const resp = await fetch('/api/documents/upload/batch', {
       method: 'POST',
       credentials: 'include',
@@ -1057,15 +1058,20 @@ async function initAdminPage() {
     }
     if (doc.status === 'done') {
       if (doc.md_status === 'structuring') {
-        return `<span class="status-badge status-processing">结构化中...</span>`;
+        return `<span class="status-badge status-processing">结构化&chunk进行中...</span>`;
       }
       if (doc.md_status === 'failed') {
         return `<span class="status-badge status-failed">结构化失败</span>`;
       }
-      if (doc.md_status === 'done' || doc.md_status === 'reviewed') {
-        return `<span class="status-badge status-done">${doc.page_count} 页</span>`;
+      if (doc.md_status === 'done') {
+        const clauses = doc.clause_count || 0;
+        const chunks = doc.chunk_count || 0;
+        return `<span class="status-badge status-done">已结构化 ${clauses} 条 · 已chunk ${chunks} 个</span>`;
       }
-      return `<span class="status-badge status-done">${doc.page_count} 页 · 待结构化</span>`;
+      if (doc.md_status === 'reviewed') {
+        return `<span class="status-badge status-done">已审核 · ${doc.page_count} 页</span>`;
+      }
+      return `<span class="status-badge status-done">待结构化 · ${doc.page_count} 页</span>`;
     }
     return `<span class="status-badge status-pending">${label}</span>`;
   }
@@ -1118,14 +1124,19 @@ async function initAdminPage() {
     }
   };
 
-  // 上传表单类型切换：动态调整标签文案
+  // 上传表单类型切换：动态调整标签文案和 accept 属性
   const docTypeSelect = document.getElementById('upload-doc-type');
-  if (docTypeSelect) {
-    docTypeSelect.addEventListener('change', function() {
-      const isStandard = this.value === '规范';
-      document.getElementById('upload-title-label').textContent = isStandard ? '规范名称 *' : '文档名称 *';
-      document.getElementById('upload-code-label').textContent = isStandard ? '规范编号 *' : '文档编号';
-      const codeInput = uploadForm.querySelector('input[name="code"]');
+  const uploadFileInput = document.getElementById('upload-file-input');
+
+  function updateUploadFormByDocType(docType) {
+    const isStandard = docType === '规范';
+    document.getElementById('upload-title-label').textContent = isStandard ? '规范名称 *' : '文档名称 *';
+    document.getElementById('upload-code-label').textContent = isStandard ? '规范编号 *' : '文档编号';
+    const fileLabel = document.getElementById('upload-file-label');
+    if (fileLabel) fileLabel.textContent = isStandard ? 'PDF 文件 *' : '文件 *';
+    if (uploadFileInput) uploadFileInput.accept = isStandard ? '.pdf' : '.pdf,.doc,.docx,.md';
+    const codeInput = uploadForm.querySelector('input[name="code"]');
+    if (codeInput) {
       if (isStandard) {
         codeInput.required = true;
         codeInput.placeholder = '如：GB/T 7929-2017';
@@ -1133,6 +1144,15 @@ async function initAdminPage() {
         codeInput.required = false;
         codeInput.placeholder = '可选';
       }
+    }
+  }
+
+  if (docTypeSelect) {
+    // 页面加载时根据当前值初始化（处理浏览器自动填充）
+    updateUploadFormByDocType(docTypeSelect.value);
+    // 切换时更新
+    docTypeSelect.addEventListener('change', function() {
+      updateUploadFormByDocType(this.value);
     });
   }
 
@@ -1160,11 +1180,9 @@ async function initAdminPage() {
     try {
       await API.uploadDocument(formData);
       uploadForm.reset();
-      // 重置标签回默认值
-      document.getElementById('upload-title-label').textContent = '规范名称 *';
-      document.getElementById('upload-code-label').textContent = '规范编号 *';
-      uploadForm.querySelector('input[name="code"]').placeholder = '如：GB/T 7929-2017';
+      // 重置标签和 accept 回默认值
       if (docTypeSelect) docTypeSelect.value = '规范';
+      updateUploadFormByDocType('规范');
       loadDocuments();
       showToast('上传成功，后台正在处理', 'success');
     } catch (e) {
@@ -1218,7 +1236,8 @@ async function initAdminPage() {
       batchBtn.textContent = '上传中...';
       batchResults.innerHTML = '';
       try {
-        const result = await API.uploadBatch(Array.from(files));
+        const docType = document.getElementById('batch-doc-type')?.value || '范文';
+        const result = await API.uploadBatch(Array.from(files), docType);
         let html = '<p style="font-weight:500;color:var(--text-primary);margin-bottom:10px">上传结果：</p>';
         for (const r of result.results) {
           const cls = r.status === 'uploaded' ? 'success' : r.status === 'skipped' ? 'skipped' : 'error';
@@ -1541,15 +1560,13 @@ function initMdReviewModule() {
 
 async function loadMdReviewDocs() {
   try {
-    const data = await API.get('/api/documents');
+    const data = await API.get('/api/documents/mdreview-docs');
     const sel = document.getElementById('mdreview-doc-select');
     const current = mdReviewState.docId;
     sel.innerHTML = '<option value="">请选择规范...</option>';
     for (const doc of data.documents || []) {
-      if (doc.status === 'done') {
-        const selected = doc.id === current ? 'selected' : '';
-        sel.innerHTML += `<option value="${doc.id}" ${selected}>${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
-      }
+      const selected = doc.id === current ? 'selected' : '';
+      sel.innerHTML += `<option value="${doc.id}" ${selected}>${escapeHtml((doc.code || '') + ' ' + (doc.title || ''))}</option>`;
     }
   } catch (e) {
     console.error('loadMdReviewDocs:', e);
@@ -2664,6 +2681,9 @@ function switchMainTab(tab) {
   document.querySelectorAll('.tab-content-section').forEach(section => {
     section.style.display = section.id === 'tab-' + tab ? '' : 'none';
   });
+  if (tab === 'writing') {
+    initChat();
+  }
 }
 
 // ═══════════════════════════════════════════
@@ -2918,141 +2938,365 @@ function typeLabel(type) {
 }
 
 // ═══════════════════════════════════════════
-// WRITING WORKBENCH
+// WRITING WORKBENCH — Guided Chat
 // ═══════════════════════════════════════════
 
 let wbCurrentSessionId = null;
-
-function getWorkbenchOutlinePayload() {
-  const outlineText = document.getElementById('wb-outline').value.trim();
-  return {
-    doc_type: document.getElementById('wb-doc-type').value,
-    title: document.getElementById('wb-title').value.trim(),
-    outline: outlineText ? outlineText.split('\n').filter(l => l.trim()) : [],
-    issuing_office: document.getElementById('wb-issuing-office').value.trim() || null,
-    recipient: document.getElementById('wb-recipient').value.trim() || null,
-    cc: document.getElementById('wb-cc').value.trim() || null,
-    date: document.getElementById('wb-date').value || null,
-    attachment: document.getElementById('wb-attachment').value.trim() || null,
-  };
-}
-
-function switchEditorView(view) {
-  document.querySelectorAll('.editor-view-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.view === view);
-  });
-  document.querySelectorAll('.editor-view-content').forEach(c => {
-    c.style.display = c.id === 'view-' + view ? '' : 'none';
-  });
-  if (view === 'outline') {
-    switchSidePanel('policy');
-  } else {
-    switchSidePanel('notes');
-  }
-}
-
-function switchSidePanel(panel) {
-  document.querySelectorAll('.sidebar-tab').forEach(t => {
-    t.classList.toggle('active', t.dataset.panel === panel);
-  });
-  document.querySelectorAll('.sidebar-panel').forEach(p => {
-    p.classList.toggle('active', p.id === 'panel-' + panel);
-  });
-}
+let wbCurrentState = 'chatting'; // chatting | outline | draft
+let wbCurrentOutline = [];
 
 function showLoading(text) {
   const overlay = document.getElementById('wb-loading-overlay');
-  document.getElementById('wb-loading-text').textContent = text;
-  overlay.style.display = 'flex';
+  if (overlay) {
+    document.getElementById('wb-loading-text').textContent = text;
+    overlay.style.display = 'flex';
+  }
 }
 
 function hideLoading() {
-  document.getElementById('wb-loading-overlay').style.display = 'none';
+  const overlay = document.getElementById('wb-loading-overlay');
+  if (overlay) overlay.style.display = 'none';
 }
 
-async function aiGenerateOutline() {
-  const payload = getWorkbenchOutlinePayload();
-  if (!payload.title) {
-    showToast('请先填写标题', 'error');
-    return;
-  }
-  if (payload.outline.length === 0) {
-    showToast('请先填写提纲要点', 'error');
-    return;
-  }
+// ── Chat Interface ──
 
-  const btn = document.getElementById('wb-ai-outline-btn');
-  btn.disabled = true;
-  showLoading('AI 正在根据检索内容优化提纲...');
+function initChat() {
+  const messagesEl = document.getElementById('chat-messages');
+  if (!messagesEl) return;
+  messagesEl.innerHTML = '';
+  wbCurrentSessionId = null;
+  wbCurrentState = 'chatting';
+  wbCurrentOutline = [];
+  const outlineCard = document.getElementById('outline-card');
+  if (outlineCard) outlineCard.style.display = 'none';
+  const chatView = document.getElementById('chat-view');
+  if (chatView) chatView.style.display = 'flex';
+  const draftView = document.getElementById('draft-view');
+  if (draftView) draftView.style.display = 'none';
+
+  // Show welcome message
+  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。');
+}
+
+function appendMessage(role, text) {
+  const messagesEl = document.getElementById('chat-messages');
+  if (!messagesEl) return;
+  const div = document.createElement('div');
+  div.className = `chat-message ${role}`;
+  const avatar = role === 'user' ? '我' : 'AI';
+  div.innerHTML = `
+    <div class="chat-avatar">${escapeHtml(avatar)}</div>
+    <div class="chat-bubble">${escapeHtml(text).replace(/\n/g, '<br>')}</div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function appendLoading() {
+  const messagesEl = document.getElementById('chat-messages');
+  if (!messagesEl) return;
+  const div = document.createElement('div');
+  div.className = 'chat-message assistant';
+  div.id = 'chat-loading';
+  div.innerHTML = `
+    <div class="chat-avatar">AI</div>
+    <div class="chat-bubble">
+      <span class="loading-dots">思考中<span>.</span><span>.</span><span>.</span></span>
+    </div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function removeLoading() {
+  const el = document.getElementById('chat-loading');
+  if (el) el.remove();
+}
+
+async function sendChatMessage() {
+  const input = document.getElementById('chat-input');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+
+  const btn = document.getElementById('chat-send-btn');
+  if (btn) btn.disabled = true;
+
+  appendMessage('user', text);
+  input.value = '';
+  input.style.height = 'auto';
+  appendLoading();
+
   try {
-    const data = await API.request('POST', '/api/writing/generate-outline', payload);
+    const payload = { message: text };
+    if (wbCurrentSessionId) payload.session_id = wbCurrentSessionId;
 
-    if (data.outline) {
-      document.getElementById('wb-outline').value = data.outline.join('\n');
-    }
+    const data = await API.request('POST', '/api/writing/chat', payload);
 
-    const suggestionsEl = document.getElementById('wb-suggestions');
-    if (data.suggestions && data.suggestions.length > 0) {
-      suggestionsEl.style.display = 'block';
-      suggestionsEl.innerHTML = '<strong>写作要点提示：</strong><ul>' +
-        data.suggestions.map(s => '<li>' + escapeHtml(s) + '</li>').join('') + '</ul>';
-    }
+    removeLoading();
+    wbCurrentSessionId = data.session_id;
+    appendMessage('assistant', data.reply);
 
-    if (data.session_id) {
-      wbCurrentSessionId = data.session_id;
+    if (data.state === 'outline' && data.outline && data.outline.length > 0) {
+      wbCurrentState = 'outline';
+      wbCurrentOutline = data.outline;
+      showOutlineCard(data.outline);
     }
-    showToast('提纲已优化', 'success');
   } catch (e) {
-    showToast('生成提纲失败: ' + e.message, 'error');
+    removeLoading();
+    appendMessage('assistant', '抱歉，处理出错了，请重试。');
+    showToast('发送失败: ' + e.message, 'error');
   } finally {
-    btn.disabled = false;
-    hideLoading();
+    if (btn) btn.disabled = false;
   }
 }
 
-async function submitOutline() {
-  const payload = getWorkbenchOutlinePayload();
-  if (!payload.title) {
-    showToast('请填写标题', 'error');
-    return;
+// Auto-resize textarea and Enter key handler
+document.addEventListener('DOMContentLoaded', function() {
+  const chatInput = document.getElementById('chat-input');
+  if (chatInput) {
+    chatInput.addEventListener('input', function() {
+      this.style.height = 'auto';
+      this.style.height = Math.min(this.scrollHeight, 120) + 'px';
+    });
+    chatInput.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendChatMessage();
+      }
+    });
   }
-  if (payload.outline.length === 0) {
-    showToast('请填写提纲要点', 'error');
+});
+
+// ── Outline Card ──
+
+function showOutlineCard(outline) {
+  const card = document.getElementById('outline-card');
+  const itemsEl = document.getElementById('outline-items');
+  if (!card || !itemsEl) return;
+  itemsEl.innerHTML = '';
+
+  outline.forEach((item, i) => {
+    const div = document.createElement('div');
+    div.className = 'outline-item';
+    div.innerHTML = `
+      <input type="text" value="${escapeHtml(item)}" data-index="${i}">
+      <button class="btn-icon" onclick="removeOutlineItem(this)" title="删除">&times;</button>
+    `;
+    itemsEl.appendChild(div);
+  });
+
+  card.style.display = 'block';
+}
+
+function addOutlineItem() {
+  const itemsEl = document.getElementById('outline-items');
+  if (!itemsEl) return;
+  const div = document.createElement('div');
+  div.className = 'outline-item';
+  const idx = itemsEl.children.length;
+  div.innerHTML = `
+    <input type="text" placeholder="新条目" data-index="${idx}">
+    <button class="btn-icon" onclick="removeOutlineItem(this)" title="删除">&times;</button>
+  `;
+  itemsEl.appendChild(div);
+}
+
+function removeOutlineItem(btn) {
+  if (btn && btn.parentElement) btn.parentElement.remove();
+}
+
+function getOutlineFromCard() {
+  const inputs = document.querySelectorAll('#outline-items input');
+  return Array.from(inputs).map(i => i.value.trim()).filter(Boolean);
+}
+
+async function confirmOutline() {
+  const outline = getOutlineFromCard();
+  if (outline.length === 0) {
+    showToast('提纲不能为空', 'error');
     return;
   }
 
-  const btn = document.getElementById('wb-generate-btn');
-  btn.disabled = true;
-  showLoading('正在生成全文，请稍候...');
+  const outlineCard = document.getElementById('outline-card');
+  if (outlineCard) outlineCard.style.display = 'none';
+  showLoading('正在检索参考资料并生成初稿...');
+
   try {
-    let sessionId = wbCurrentSessionId;
-    if (!sessionId) {
-      const outlineResp = await API.request('POST', '/api/writing/generate-outline', payload);
-      sessionId = outlineResp.session_id;
-      if (outlineResp.outline) payload.outline = outlineResp.outline;
-    }
-
-    const draftResp = await API.request('POST', '/api/writing/generate-draft', {
-      session_id: sessionId, outline: payload.outline,
+    const draftResp = await API.request('POST', `/api/writing/chat/${wbCurrentSessionId}/confirm-outline`, {
+      session_id: wbCurrentSessionId,
+      outline: outline,
     });
 
-    wbCurrentSessionId = sessionId;
+    wbCurrentState = 'draft';
+    wbCurrentOutline = outline;
 
     const editor = document.getElementById('draft-editor');
-    editor.innerHTML = escapeHtml(draftResp.final_text || '').replace(/\n/g, '<br>');
+    if (editor) editor.innerHTML = escapeHtml(draftResp.final_text || '').replace(/\n/g, '<br>');
 
-    switchEditorView('draft');
+    const chatView = document.getElementById('chat-view');
+    if (chatView) chatView.style.display = 'none';
+    const draftView = document.getElementById('draft-view');
+    if (draftView) draftView.style.display = 'flex';
+
+    const titleEl = document.getElementById('draft-title');
+    if (titleEl) {
+      titleEl.textContent = draftResp.final_text ? draftResp.final_text.split('\n')[0].substring(0, 30) : '未命名文稿';
+    }
+
     showToast('文稿已生成', 'success');
   } catch (e) {
-    showToast('生成文稿失败: ' + e.message, 'error');
+    showToast('生成失败: ' + e.message, 'error');
   } finally {
-    btn.disabled = false;
     hideLoading();
   }
 }
 
-function backToOutline() {
-  switchEditorView('outline');
+async function regenerateOutline() {
+  const outlineCard = document.getElementById('outline-card');
+  if (outlineCard) outlineCard.style.display = 'none';
+  appendMessage('assistant', '好的，请告诉我需要调整的方向，我会重新生成提纲。');
+}
+
+// ── Draft View ──
+
+function backToChat() {
+  const draftView = document.getElementById('draft-view');
+  if (draftView) draftView.style.display = 'none';
+  const chatView = document.getElementById('chat-view');
+  if (chatView) chatView.style.display = 'flex';
+}
+
+function startNewChat() {
+  initChat();
+}
+
+// ── AI Polish ──
+
+let _polishOriginalText = '';
+let _polishRevisedText = '';
+
+function getSelectedText() {
+  const selection = window.getSelection();
+  if (!selection.rangeCount) return '';
+  return selection.toString().trim();
+}
+
+// Show polish button on text selection
+let _polishFloatBtn = null;
+
+document.addEventListener('selectionchange', function() {
+  const selected = getSelectedText();
+  const editor = document.getElementById('draft-editor');
+
+  if (selected && selected.length > 5 && editor && editor.contains(document.activeElement)) {
+    if (!_polishFloatBtn) {
+      _polishFloatBtn = document.createElement('button');
+      _polishFloatBtn.className = 'btn btn-primary btn-sm';
+      _polishFloatBtn.textContent = 'AI 润色';
+      _polishFloatBtn.style.cssText = 'position:fixed;z-index:200;padding:4px 12px;font-size:13px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.15);';
+      _polishFloatBtn.onclick = function() {
+        const text = getSelectedText();
+        if (text) polishSelection(text);
+        hidePolishFloatBtn();
+      };
+      document.body.appendChild(_polishFloatBtn);
+    }
+    try {
+      const range = window.getSelection().getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      _polishFloatBtn.style.left = rect.left + 'px';
+      _polishFloatBtn.style.top = (rect.top - 36) + 'px';
+      _polishFloatBtn.style.display = 'block';
+    } catch (e) {
+      hidePolishFloatBtn();
+    }
+  } else {
+    hidePolishFloatBtn();
+  }
+});
+
+function hidePolishFloatBtn() {
+  if (_polishFloatBtn) _polishFloatBtn.style.display = 'none';
+}
+
+async function polishSelection(text) {
+  showLoading('AI 正在润色...');
+  try {
+    const resp = await API.request('POST', `/api/writing/chat/${wbCurrentSessionId}/polish`, {
+      text: text,
+      scope: 'selection',
+    });
+
+    _polishOriginalText = text;
+    _polishRevisedText = resp.polished_text;
+    showPolishPopup(resp);
+  } catch (e) {
+    showToast('润色失败: ' + e.message, 'error');
+  } finally {
+    hideLoading();
+  }
+}
+
+async function polishFullText() {
+  const editor = document.getElementById('draft-editor');
+  const text = editor ? (editor.innerText || '') : '';
+  if (!text.trim()) {
+    showToast('编辑器为空', 'error');
+    return;
+  }
+  showLoading('AI 正在润色全文...');
+  try {
+    const resp = await API.request('POST', `/api/writing/chat/${wbCurrentSessionId}/polish`, {
+      text: text,
+      scope: 'full',
+    });
+
+    _polishOriginalText = text;
+    _polishRevisedText = resp.polished_text;
+    showPolishPopup(resp);
+  } catch (e) {
+    showToast('润色失败: ' + e.message, 'error');
+  } finally {
+    hideLoading();
+  }
+}
+
+function showPolishPopup(resp) {
+  const popup = document.getElementById('polish-popup');
+  const diffEl = document.getElementById('polish-diff');
+  if (!popup || !diffEl) return;
+
+  let html = '';
+  if (resp.changes && resp.changes.length > 0) {
+    resp.changes.forEach(c => {
+      html += `<div style="margin-bottom:12px;">`;
+      html += `<span class="diff-original">${escapeHtml(c.original)}</span>`;
+      html += ` → <span class="diff-revised">${escapeHtml(c.revised)}</span>`;
+      html += `<span class="diff-reason">${escapeHtml(c.reason)}</span>`;
+      html += `</div>`;
+    });
+  } else {
+    html = `<p>润色完成，无明显修改建议。</p>`;
+    html += `<div style="margin-top:12px;padding:12px;background:var(--bg);border-radius:8px;">${escapeHtml(resp.polished_text).replace(/\n/g, '<br>')}</div>`;
+  }
+
+  diffEl.innerHTML = html;
+  popup.style.display = 'flex';
+}
+
+function closePolishPopup() {
+  const popup = document.getElementById('polish-popup');
+  if (popup) popup.style.display = 'none';
+}
+
+function acceptPolish() {
+  const editor = document.getElementById('draft-editor');
+  if (editor) {
+    editor.innerHTML = escapeHtml(_polishRevisedText).replace(/\n/g, '<br>');
+  }
+  closePolishPopup();
+  showToast('已应用修改', 'success');
 }
 
 function execDraftCmd(command, value) {
@@ -3062,12 +3306,8 @@ function execDraftCmd(command, value) {
 
 function exportWorkbenchWord() {
   if (!wbCurrentSessionId) {
-    showToast('请先生成文稿', 'error');
+    showToast('无活动会话', 'error');
     return;
   }
   window.location.href = `/api/writing/${wbCurrentSessionId}/download`;
-}
-
-function showWorkbenchHelp() {
-  showToast('使用流程：填写提纲 → AI 辅助优化 → 确认后生成全文 → 在草稿视图中编辑 → 导出 Word', 'info');
 }
