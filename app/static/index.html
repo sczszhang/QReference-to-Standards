@@ -117,137 +117,93 @@
 
     <!-- Writing Workbench Section -->
     <div class="tab-content-section" id="tab-writing" style="display:none">
-      <div class="workbench-panel">
-        <div class="workbench-header">
-          <div class="workbench-title">写作工作台</div>
-          <div class="workbench-header-actions">
-            <button class="btn btn-ghost btn-sm" onclick="showWorkbenchHelp()">帮助</button>
-          </div>
+      <!-- Chat View -->
+      <div class="chat-view" id="chat-view">
+        <div class="chat-header">
+          <div class="chat-title">写作工作台</div>
+          <button class="btn btn-ghost btn-sm" onclick="startNewChat()">新对话</button>
         </div>
-        <div class="workbench-body">
-          <!-- LEFT: Editor Area -->
-          <div class="workbench-editor">
-            <div class="editor-view-tabs">
-              <button class="editor-view-btn active" data-view="outline" onclick="switchEditorView('outline')">大纲</button>
-              <button class="editor-view-btn" data-view="draft" onclick="switchEditorView('draft')">草稿</button>
-            </div>
-            <!-- Outline View -->
-            <div class="editor-view-content active" id="view-outline">
-              <div class="outline-form">
-                <div class="outline-form-row">
-                  <div class="outline-form-group">
-                    <label>文种</label>
-                    <select id="wb-doc-type">
-                      <option value="通知">通知</option>
-                      <option value="报告">报告</option>
-                      <option value="请示">请示</option>
-                      <option value="函">函</option>
-                      <option value="纪要">纪要</option>
-                      <option value="通报">通报</option>
-                      <option value="批复">批复</option>
-                      <option value="意见">意见</option>
-                    </select>
-                  </div>
-                  <div class="outline-form-group" style="flex:2">
-                    <label>标题</label>
-                    <input type="text" id="wb-title" placeholder="输入公文标题">
-                  </div>
-                </div>
-                <div class="outline-form-row">
-                  <div class="outline-form-group">
-                    <label>发文单位</label>
-                    <input type="text" id="wb-issuing-office" placeholder="如：自然资源部">
-                  </div>
-                  <div class="outline-form-group">
-                    <label>主送机关</label>
-                    <input type="text" id="wb-recipient" placeholder="如：各省自然资源厅">
-                  </div>
-                </div>
-                <div class="outline-form-row">
-                  <div class="outline-form-group">
-                    <label>抄送机关</label>
-                    <input type="text" id="wb-cc" placeholder="可选">
-                  </div>
-                  <div class="outline-form-group">
-                    <label>日期</label>
-                    <input type="date" id="wb-date">
-                  </div>
-                  <div class="outline-form-group">
-                    <label>附件说明</label>
-                    <input type="text" id="wb-attachment" placeholder="可选">
-                  </div>
-                </div>
-                <div class="outline-form-group">
-                  <label>提纲要点 <span style="font-weight:400;color:var(--text-muted)">（每行一个要点）</span></label>
-                  <textarea id="wb-outline" rows="10" placeholder="每行一个要点，如：&#10;1. 项目背景和意义&#10;2. 主要工作内容&#10;3. 技术路线和方法&#10;4. 预期成果"></textarea>
-                </div>
-                <div class="outline-suggestions" id="wb-suggestions" style="display:none"></div>
-                <div class="outline-form-actions">
-                  <button class="btn btn-ghost btn-sm" id="wb-ai-outline-btn" onclick="aiGenerateOutline()">AI 辅助生成提纲</button>
-                  <button class="btn btn-primary" id="wb-generate-btn" onclick="submitOutline()">开始起草</button>
-                </div>
-              </div>
-            </div>
-            <!-- Draft View -->
-            <div class="editor-view-content" id="view-draft" style="display:none">
-              <div class="draft-toolbar">
-                <button class="btn btn-ghost btn-sm" onclick="backToOutline()">← 返回大纲</button>
-                <div class="draft-toolbar-spacer"></div>
-                <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchWord()">导出 Word</button>
-              </div>
-              <div class="draft-editor-container">
-                <div class="draft-editor-toolbar">
-                  <button onclick="execDraftCmd('bold')" title="加粗"><b>B</b></button>
-                  <button onclick="execDraftCmd('italic')" title="斜体"><i>I</i></button>
-                  <button onclick="execDraftCmd('underline')" title="下划线"><u>U</u></button>
-                  <span class="draft-tb-sep"></span>
-                  <button onclick="execDraftCmd('formatBlock', 'h1')" title="一级标题">H1</button>
-                  <button onclick="execDraftCmd('formatBlock', 'h2')" title="二级标题">H2</button>
-                  <button onclick="execDraftCmd('formatBlock', 'h3')" title="三级标题">H3</button>
-                  <span class="draft-tb-sep"></span>
-                  <button onclick="execDraftCmd('insertUnorderedList')" title="列表">≡</button>
-                  <button onclick="execDraftCmd('insertOrderedList')" title="编号列表">#</button>
-                  <button onclick="execDraftCmd('outdent')" title="减少缩进">←</button>
-                  <button onclick="execDraftCmd('indent')" title="增加缩进">→</button>
-                </div>
-                <div id="draft-editor" class="draft-editor" contenteditable="true"></div>
-              </div>
-            </div>
-          </div>
-          <!-- RIGHT: Sidebar -->
-          <div class="workbench-sidebar">
-            <div class="sidebar-tabs">
-              <button class="sidebar-tab active" data-panel="policy" onclick="switchSidePanel('policy')">政策参考</button>
-              <button class="sidebar-tab" data-panel="notes" onclick="switchSidePanel('notes')">规范</button>
-              <button class="sidebar-tab" data-panel="standards" onclick="switchSidePanel('standards')">标准</button>
-              <button class="sidebar-tab" data-panel="fanwen" onclick="switchSidePanel('fanwen')">范文</button>
-              <button class="sidebar-tab" data-panel="changes" onclick="switchSidePanel('changes')">修改建议</button>
-            </div>
-            <div class="sidebar-panels">
-              <div class="sidebar-panel active" id="panel-policy">
-                <div class="panel-placeholder">根据大纲内容自动检索相关政策文件</div>
-              </div>
-              <div class="sidebar-panel" id="panel-notes">
-                <div class="panel-placeholder">格式规范和用语规范将自动注入生成流程</div>
-              </div>
-              <div class="sidebar-panel" id="panel-standards">
-                <div class="panel-placeholder">相关国家标准引用将自动注入生成流程</div>
-              </div>
-              <div class="sidebar-panel" id="panel-fanwen">
-                <div class="panel-placeholder">同类范文将自动检索并参考</div>
-              </div>
-              <div class="sidebar-panel" id="panel-changes">
-                <div class="panel-placeholder">生成后自动检查格式和用语问题</div>
-              </div>
-            </div>
+        <div class="chat-messages" id="chat-messages">
+          <!-- Messages will be inserted here -->
+        </div>
+        <div class="chat-input-area">
+          <div class="chat-input-wrap">
+            <textarea id="chat-input" rows="1" placeholder="描述你想写的材料..."></textarea>
+            <button class="chat-send-btn" onclick="sendChatMessage()" id="chat-send-btn">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
           </div>
         </div>
       </div>
-      <!-- Loading overlay -->
+
+      <!-- Outline Card (overlay in chat) -->
+      <div class="outline-card" id="outline-card" style="display:none">
+        <div class="outline-card-header">
+          <strong>生成的提纲</strong>
+          <span class="outline-card-hint">可直接编辑</span>
+        </div>
+        <div class="outline-card-body">
+          <div id="outline-items"></div>
+          <button class="btn btn-sm btn-ghost" onclick="addOutlineItem()">+ 添加条目</button>
+        </div>
+        <div class="outline-card-actions">
+          <button class="btn btn-ghost" onclick="regenerateOutline()">重新生成</button>
+          <button class="btn btn-primary" onclick="confirmOutline()">确认提纲，开始起草</button>
+        </div>
+      </div>
+
+      <!-- Draft Editor View -->
+      <div class="draft-view" id="draft-view" style="display:none">
+        <div class="draft-header">
+          <button class="btn btn-ghost btn-sm" onclick="backToChat()">返回对话</button>
+          <div class="draft-title" id="draft-title"></div>
+          <div class="draft-actions">
+            <button class="btn btn-ghost btn-sm" onclick="polishFullText()">AI 润色全文</button>
+            <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchWord()">导出 Word</button>
+          </div>
+        </div>
+        <div class="draft-editor-full">
+          <div class="draft-editor-toolbar">
+            <button onclick="execDraftCmd('bold')" title="加粗"><b>B</b></button>
+            <button onclick="execDraftCmd('italic')" title="斜体"><i>I</i></button>
+            <button onclick="execDraftCmd('underline')" title="下划线"><u>U</u></button>
+            <span class="draft-tb-sep"></span>
+            <button onclick="execDraftCmd('formatBlock', 'h1')" title="一级标题">H1</button>
+            <button onclick="execDraftCmd('formatBlock', 'h2')" title="二级标题">H2</button>
+            <button onclick="execDraftCmd('formatBlock', 'h3')" title="三级标题">H3</button>
+            <span class="draft-tb-sep"></span>
+            <button onclick="execDraftCmd('insertUnorderedList')" title="列表">≡</button>
+            <button onclick="execDraftCmd('insertOrderedList')" title="编号列表">#</button>
+            <button onclick="execDraftCmd('outdent')" title="减少缩进">←</button>
+            <button onclick="execDraftCmd('indent')" title="增加缩进">→</button>
+          </div>
+          <div id="draft-editor" class="draft-editor" contenteditable="true"></div>
+        </div>
+      </div>
+
+      <!-- Polish Popup -->
+      <div class="polish-popup" id="polish-popup" style="display:none">
+        <div class="polish-popup-header">
+          <strong>AI 润色建议</strong>
+          <button onclick="closePolishPopup()">&times;</button>
+        </div>
+        <div class="polish-popup-body">
+          <div class="polish-diff" id="polish-diff"></div>
+        </div>
+        <div class="polish-popup-actions">
+          <button class="btn btn-ghost" onclick="closePolishPopup()">取消</button>
+          <button class="btn btn-primary" onclick="acceptPolish()">应用修改</button>
+        </div>
+      </div>
+
+      <!-- Loading Overlay -->
       <div id="wb-loading-overlay" style="display:none">
         <div class="thinking-state">
           <div class="thinking-spinner"></div>
-          <p id="wb-loading-text">AI 正在生成提纲...</p>
+          <p id="wb-loading-text">AI 正在处理...</p>
         </div>
       </div>
     </div>
