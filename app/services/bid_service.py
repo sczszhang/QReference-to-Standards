@@ -46,6 +46,31 @@ def _renumber_outline_tree(nodes: list, prefix: str = "") -> list:
     return result
 
 
+def _flatten_leaf_nodes(nodes: list, parent_title: str = "") -> list:
+    """Extract all leaf nodes from a tree into a flat list with full path titles.
+
+    Each leaf gets: id, title, full_title (e.g. "章标题 > 节标题 > 条标题"),
+    description, source_requirement_id, depth.
+    """
+    leaves = []
+    for node in nodes:
+        title = node.get("title", "")
+        full_title = f"{parent_title} > {title}" if parent_title else title
+        children = node.get("children", [])
+        if not children:
+            leaves.append({
+                "id": node.get("id", ""),
+                "title": title,
+                "full_title": full_title,
+                "description": node.get("description", ""),
+                "source_requirement_id": node.get("source_requirement_id", ""),
+                "depth": full_title.count(" > ") + 1,
+            })
+        else:
+            leaves.extend(_flatten_leaf_nodes(children, full_title))
+    return leaves
+
+
 CATEGORY_LABELS = {
     "basic_info": "单位概况",
     "personnel": "人员信息",

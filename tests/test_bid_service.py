@@ -84,3 +84,44 @@ class TestBidOutlineTree:
         assert len(tree) >= 6
         assert all("id" in n and "title" in n for n in tree)
         assert all(len(n.get("children", [])) >= 1 for n in tree)
+
+
+class TestFlattenLeaves:
+    def test_simple_tree(self):
+        from app.services.bid_service import _flatten_leaf_nodes
+        tree = [
+            {"id": "1", "title": "章1", "children": [
+                {"id": "1.1", "title": "节1.1", "children": [
+                    {"id": "1.1.1", "title": "条1.1.1", "children": []}
+                ]}
+            ]}
+        ]
+        leaves = _flatten_leaf_nodes(tree)
+        assert len(leaves) == 1
+        assert leaves[0]["full_title"] == "章1 > 节1.1 > 条1.1.1"
+
+    def test_multiple_leaves(self):
+        from app.services.bid_service import _flatten_leaf_nodes
+        tree = [
+            {"id": "1", "title": "章1", "children": [
+                {"id": "1.1", "title": "节1.1", "children": []},
+                {"id": "1.2", "title": "节1.2", "children": []},
+            ]},
+            {"id": "2", "title": "章2", "children": [
+                {"id": "2.1", "title": "节2.1", "children": []},
+            ]},
+        ]
+        leaves = _flatten_leaf_nodes(tree)
+        assert len(leaves) == 3
+        assert leaves[0]["full_title"] == "章1 > 节1.1"
+
+    def test_empty_tree(self):
+        from app.services.bid_service import _flatten_leaf_nodes
+        assert _flatten_leaf_nodes([]) == []
+
+    def test_preserves_fields(self):
+        from app.services.bid_service import _flatten_leaf_nodes
+        tree = [{"id": "1", "title": "章1", "description": "测试", "source_requirement_id": "SC1", "children": []}]
+        leaves = _flatten_leaf_nodes(tree)
+        assert leaves[0]["description"] == "测试"
+        assert leaves[0]["source_requirement_id"] == "SC1"
