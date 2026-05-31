@@ -49,3 +49,38 @@ class TestNormalizeRequirements:
         items = [{"id": "SC1", "text": None}]
         result = _normalize_requirements(items, "SC")
         assert result[0]["text"] == ""
+
+
+class TestBidOutlineTree:
+    def test_renumber_simple(self):
+        from app.services.bid_service import _renumber_outline_tree
+        nodes = [{"title": "A", "children": []}, {"title": "B", "children": []}]
+        result = _renumber_outline_tree(nodes)
+        assert result[0]["id"] == "1"
+        assert result[1]["id"] == "2"
+
+    def test_renumber_nested(self):
+        from app.services.bid_service import _renumber_outline_tree
+        nodes = [{"title": "A", "children": [
+            {"title": "A1", "children": [
+                {"title": "A1a", "children": []}
+            ]}
+        ]}]
+        result = _renumber_outline_tree(nodes)
+        assert result[0]["id"] == "1"
+        assert result[0]["children"][0]["id"] == "1.1"
+        assert result[0]["children"][0]["children"][0]["id"] == "1.1.1"
+
+    def test_renumber_preserves_fields(self):
+        from app.services.bid_service import _renumber_outline_tree
+        nodes = [{"title": "A", "description": "desc A", "source_requirement_id": "SC1", "children": []}]
+        result = _renumber_outline_tree(nodes)
+        assert result[0]["description"] == "desc A"
+        assert result[0]["source_requirement_id"] == "SC1"
+
+    def test_fallback_outline_tree_structure(self):
+        from app.services.bid_service import _fallback_outline_tree
+        tree = _fallback_outline_tree()
+        assert len(tree) >= 6
+        assert all("id" in n and "title" in n for n in tree)
+        assert all(len(n.get("children", [])) >= 1 for n in tree)

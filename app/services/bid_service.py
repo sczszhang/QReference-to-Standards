@@ -29,6 +29,23 @@ def _normalize_requirements(items: list, prefix: str) -> list:
     return result
 
 
+def _renumber_outline_tree(nodes: list, prefix: str = "") -> list:
+    """Recursively renumber outline nodes."""
+    result = []
+    for i, node in enumerate(nodes, 1):
+        node_id = f"{prefix}{i}" if prefix else str(i)
+        children = node.get("children", [])
+        renumbered = {
+            "id": node_id,
+            "title": node.get("title", ""),
+            "description": node.get("description", ""),
+            "source_requirement_id": node.get("source_requirement_id", ""),
+            "children": _renumber_outline_tree(children, f"{node_id}.") if children else [],
+        }
+        result.append(renumbered)
+    return result
+
+
 CATEGORY_LABELS = {
     "basic_info": "单位概况",
     "personnel": "人员信息",
@@ -159,9 +176,9 @@ def _fallback_analysis(text: str) -> dict:
 
 
 async def generate_outline(analysis: dict) -> dict:
-    """Generate bid outline based on analysis and company info."""
+    """Generate bid outline as 3-level tree based on analysis and company info."""
     if not DEEPSEEK_API_KEY:
-        return {"outline": _fallback_outline()}
+        return {"outline": _fallback_outline_tree()}
 
     company_info_dict = get_company_info()
     company_text = _format_company_info_for_prompt(company_info_dict)
@@ -171,8 +188,7 @@ async def generate_outline(analysis: dict) -> dict:
     user_prompt = (
         f"【招标分析】\n{analysis_json}\n\n"
         f"【企业信息】\n{company_text}\n\n"
-        f"请根据上述信息生成标书提纲，返回 JSON 格式：\n"
-        f'{{"outline": ["章标题1", "章标题2 > 节标题", ...]}}'
+        f"请根据上述信息生成三级标书提纲，返回 JSON 格式。"
     )
 
     try:
@@ -195,29 +211,89 @@ async def generate_outline(analysis: dict) -> dict:
             )
 
             if response.status_code != 200:
-                return {"outline": _fallback_outline()}
+                return {"outline": _fallback_outline_tree()}
 
             data = response.json()
             content = data["choices"][0]["message"]["content"] or ""
             result = json.loads(content)
-            if "outline" not in result or not result["outline"]:
-                return {"outline": _fallback_outline()}
-            return result
+            raw_outline = result.get("outline", [])
+            if not raw_outline:
+                return {"outline": _fallback_outline_tree()}
+
+            outline = _renumber_outline_tree(raw_outline)
+            return {"outline": outline}
 
     except (httpx.HTTPError, json.JSONDecodeError, KeyError) as e:
         logger.exception("Outline generation failed: %s", e)
-        return {"outline": _fallback_outline()}
+        return {"outline": _fallback_outline_tree()}
 
 
-def _fallback_outline() -> List[str]:
+def _fallback_outline_tree() -> list:
+    """Return a fallback 3-level outline tree."""
     return [
-        "公司概况与技术实力",
-        "项目理解与总体方案",
-        "详细技术方案",
-        "项目组织与人员配置",
-        "项目进度计划",
-        "质量保证措施",
-        "服务承诺与后续保障",
+        {
+            "id": "1", "title": "公司概况与技术实力", "description": "介绍公司基本情况和技术能力",
+            "source_requirement_id": "", "children": [
+                {"id": "1.1", "title": "公司简介", "description": "注册资金、经营范围、资质等级",
+                 "source_requirement_id": "", "children": []},
+                {"id": "1.2", "title": "技术团队", "description": "核心技术人员及职称",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "2", "title": "项目理解与总体方案", "description": "对招标需求的理解和总体思路",
+            "source_requirement_id": "", "children": [
+                {"id": "2.1", "title": "项目背景分析", "description": "对项目需求的理解",
+                 "source_requirement_id": "", "children": []},
+                {"id": "2.2", "title": "总体技术路线", "description": "技术方案框架",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "3", "title": "详细技术方案", "description": "核心技术方案详细描述",
+            "source_requirement_id": "", "children": [
+                {"id": "3.1", "title": "技术方案设计", "description": "方案详细设计",
+                 "source_requirement_id": "", "children": []},
+                {"id": "3.2", "title": "关键技术指标", "description": "技术参数和指标",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "4", "title": "项目组织与人员配置", "description": "项目团队和人员安排",
+            "source_requirement_id": "", "children": [
+                {"id": "4.1", "title": "项目组织结构", "description": "组织架构图和管理体系",
+                 "source_requirement_id": "", "children": []},
+                {"id": "4.2", "title": "项目团队人员", "description": "项目经理及核心成员",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "5", "title": "项目进度计划", "description": "项目时间安排和里程碑",
+            "source_requirement_id": "", "children": [
+                {"id": "5.1", "title": "进度安排", "description": "各阶段时间节点",
+                 "source_requirement_id": "", "children": []},
+                {"id": "5.2", "title": "里程碑计划", "description": "关键里程碑",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "6", "title": "质量保证措施", "description": "质量管理体系和保证措施",
+            "source_requirement_id": "", "children": [
+                {"id": "6.1", "title": "质量管理体系", "description": "质量标准和流程",
+                 "source_requirement_id": "", "children": []},
+                {"id": "6.2", "title": "质量保证措施", "description": "具体保证措施",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
+        {
+            "id": "7", "title": "服务承诺与后续保障", "description": "售后服务和技术支持",
+            "source_requirement_id": "", "children": [
+                {"id": "7.1", "title": "服务承诺", "description": "服务内容和标准",
+                 "source_requirement_id": "", "children": []},
+                {"id": "7.2", "title": "后续保障", "description": "长期技术支持",
+                 "source_requirement_id": "", "children": []},
+            ]
+        },
     ]
 
 
