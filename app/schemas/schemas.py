@@ -196,11 +196,21 @@ class OutlineRequest(BaseModel):
     date: Optional[str] = Field(None, max_length=50)
     attachment: Optional[str] = Field(None, max_length=500)
     outline: List[str] = Field(..., min_length=1)
+    word_count: int = Field(default=1500, ge=100, le=10000, description="目标字数")
 
 
 class DraftRequest(BaseModel):
     session_id: str
     outline: List[str] = Field(..., min_length=1)
+    word_count: Optional[int] = Field(default=None, ge=100, le=10000)
+    style_preset: Optional[str] = Field(default=None, pattern=r"^(official|technical|notice|request|summary|)$")
+
+
+
+class StylePresetInfo(BaseModel):
+    id: str
+    name: str
+    summary: str
 
 
 class WritingSessionResponse(BaseModel):
@@ -271,6 +281,26 @@ class WritingSessionListItem(BaseModel):
     updated_at: str
 
 
+class HumanizeRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=50000)
+    mode: str = Field(default="roleplay", pattern=r"^(roleplay|analysis|academic|literary|hybrid)$")
+
+
+class TextMetrics(BaseModel):
+    burstiness: float = 0.0
+    vocabulary_diversity: float = 0.0
+    sentence_count: int = 0
+    avg_sentence_length: float = 0.0
+
+
+class HumanizeResponse(BaseModel):
+    humanized_text: str
+    mode: str
+    error: Optional[str] = None
+    metrics_before: Optional[TextMetrics] = None
+    metrics_after: Optional[TextMetrics] = None
+
+
 class OutlineResponse(BaseModel):
     outline: List[str]
     suggestions: List[str] = []
@@ -320,3 +350,89 @@ class WritingResponse(BaseModel):
     changes: List[ChangeItem] = []
     referenced_standards: List[StandardRef] = []
     word_download_url: Optional[str] = None
+
+
+# ── Bid / 标书制作 ──
+
+class RequirementItem(BaseModel):
+    """A scoring/technical requirement with an ID for traceability."""
+    id: str = ""
+    text: str = ""
+
+
+class BidOutlineNode(BaseModel):
+    """A node in the bid outline tree. Leaf nodes have empty children."""
+    id: str = ""
+    title: str = ""
+    description: str = ""
+    source_requirement_id: str = ""
+    children: List["BidOutlineNode"] = []
+
+
+class BidChapterItem(BaseModel):
+    """A single chapter with its content, stored in session."""
+    title: str = ""
+    content: str = ""
+    node_id: str = ""
+
+
+class BidAnalysisResponse(BaseModel):
+    session_id: str
+    project_name: str = ""
+    budget: str = ""
+    duration: str = ""
+    qualification_requirements: List[str] = []
+    scoring_criteria: List[RequirementItem] = []
+    technical_requirements: List[RequirementItem] = []
+    submission_requirements: List[str] = []
+    raw_text: str = ""
+    reference_summary: str = ""
+
+
+class BidOutlineRequest(BaseModel):
+    session_id: str
+
+
+class BidChapterRequest(BaseModel):
+    session_id: str
+    chapter_title: str
+    chapter_index: int
+    total_chapters: int
+
+
+class BidOutlineResponse(BaseModel):
+    outline: List[BidOutlineNode]
+
+
+# ── Company Info / 企业信息 ──
+
+class CompanyInfoCreate(BaseModel):
+    category: str = Field(..., pattern=r"^(basic_info|personnel|qualification|award|other)$")
+    title: str = Field(..., min_length=1, max_length=255)
+    content: str = ""
+    file_paths: str = "[]"
+    sort_order: int = 0
+
+
+class CompanyInfoUpdate(BaseModel):
+    category: Optional[str] = Field(None, pattern=r"^(basic_info|personnel|qualification|award|other)$")
+    title: Optional[str] = Field(None, min_length=1, max_length=255)
+    content: Optional[str] = None
+    file_paths: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class CompanyInfoResponse(BaseModel):
+    id: int
+    category: str
+    title: str
+    content: str = ""
+    file_paths: str = "[]"
+    sort_order: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class CompanyInfoListResponse(BaseModel):
+    items: List[CompanyInfoResponse]
+    total: int
