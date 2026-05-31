@@ -131,24 +131,31 @@ def _format_company_info_for_prompt(company_info_dict: dict) -> str:
 
 
 async def analyze_bid_document(tender_text: str, reference_text: str = "") -> dict:
-    """Analyze tender document and extract structured information."""
+    """Analyze tender document and extract structured information.
+
+    Message order optimized for Prompt Cache:
+    1. system (stable role/format)
+    2. user: tender text (stable large block)
+    3. user: reference (semi-stable)
+    4. user: task instruction (diff — varies per call)
+    """
     if not DEEPSEEK_API_KEY:
         return _fallback_analysis(tender_text)
 
-    # Build prompt with reference text if available
-    ref_section = ""
+    messages = [
+        {"role": "system", "content": BID_ANALYSIS_SYSTEM},
+        {"role": "user", "content": f"【招标文件原文】\n{tender_text[:80000]}"},
+    ]
     if reference_text:
-        ref_section = f"\n\n【参考标书摘要】\n以下为历史中标标书内容，请分析其风格特征：\n{reference_text[:6000]}"
-
-    user_prompt = (
-        f"请分析以下招标文件内容，提取关键结构化信息。\n\n"
-        f"【招标文件】\n{tender_text[:80000]}{ref_section}\n\n"
-        f"请严格按照 JSON 格式返回，包含以下字段：\n"
+        messages.append({"role": "user", "content": f"【参考标书】\n{reference_text[:6000]}"})
+    messages.append({
+        "role": "user",
+        "content": f"【任务】请分析上述招标文件，提取结构化信息并按 JSON 格式返回。包含以下字段：\n"
         f'{{"project_name": "", "budget": "", "duration": "", '
         f'"qualification_requirements": [], "scoring_criteria": [], '
         f'"technical_requirements": [], "submission_requirements": [], '
         f'"reference_summary": ""}}'
-    )
+    })
 
     try:
         async with httpx.AsyncClient(timeout=180.0) as client:
@@ -160,10 +167,7 @@ async def analyze_bid_document(tender_text: str, reference_text: str = "") -> di
                 },
                 json={
                     "model": DEEPSEEK_MODEL,
-                    "messages": [
-                        {"role": "system", "content": BID_ANALYSIS_SYSTEM},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    "messages": messages,
                     "temperature": 0.1,
                     "response_format": {"type": "json_object"},
                 },
@@ -202,7 +206,14 @@ def _fallback_analysis(text: str) -> dict:
 
 
 async def generate_outline(analysis: dict) -> dict:
-    """Generate bid outline as 3-level tree based on analysis and company info."""
+    """Generate bid outline as 3-level tree based on analysis and company info.
+
+    Message order optimized for Prompt Cache:
+    1. system (stable role/format)
+    2. user: tender analysis (stable large block)
+    3. user: company info (stable large block)
+    4. user: task instruction (diff — varies per call)
+    """
     if not DEEPSEEK_API_KEY:
         return {"outline": _fallback_outline_tree()}
 
@@ -211,11 +222,12 @@ async def generate_outline(analysis: dict) -> dict:
 
     analysis_json = json.dumps(analysis, ensure_ascii=False, indent=2)
 
-    user_prompt = (
-        f"【招标分析】\n{analysis_json}\n\n"
-        f"【企业信息】\n{company_text}\n\n"
-        f"请根据上述信息生成三级标书提纲，返回 JSON 格式。"
-    )
+    messages = [
+        {"role": "system", "content": BID_OUTLINE_SYSTEM},
+        {"role": "user", "content": f"【招标分析】\n{analysis_json}"},
+        {"role": "user", "content": f"【企业信息】\n{company_text}"},
+        {"role": "user", "content": f"【任务】请根据上述信息生成三级标书提纲，每个节点需包含 title、description 和 source_requirement_id。返回 JSON 格式。"},
+    ]
 
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -227,10 +239,7 @@ async def generate_outline(analysis: dict) -> dict:
                 },
                 json={
                     "model": DEEPSEEK_MODEL,
-                    "messages": [
-                        {"role": "system", "content": BID_OUTLINE_SYSTEM},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    "messages": messages,
                     "temperature": 0.3,
                     "response_format": {"type": "json_object"},
                 },
@@ -333,7 +342,14 @@ async def generate_chapter_stream(
     previous_chapters: List[dict],
     reference_text: str = "",
 ) -> AsyncGenerator[str, None]:
-    """Stream-generate a single bid chapter."""
+    """Stream-generate a single bid chapter.
+
+    Message order optimized for Prompt Cache:
+    1. system (stable role/format)
+    2. user: analysis (stable large block)
+    3. user: company info (stable large block)
+    4. user: outline + instruction (diff — task changes per chapter)
+    """
     if not DEEPSEEK_API_KEY:
         yield f"data: {json.dumps({'error': 'DeepSeek API 未配置'})}\n\n"
         return
@@ -341,25 +357,28 @@ async def generate_chapter_stream(
     company_text = _format_company_info_for_prompt(company_info_dict)
     analysis_json = json.dumps(analysis, ensure_ascii=False, indent=2)
 
-    # Build context
     prev_titles = [pc["title"] for pc in previous_chapters]
     prev_titles_str = "\n".join(f"- {t}" for t in prev_titles) if prev_titles else "（尚无已生成章节）"
-
     outline_str = "\n".join(f"- {item}" for item in outline)
 
     ref_section = ""
     if reference_text:
-        ref_section = f"\n\n【参考标书风格参考（以下为历史中标标书节选，供参考其表达风格）】\n{reference_text[:4000]}"
+        ref_section = f"\n\n【参考标书风格参考】\n{reference_text[:4000]}"
 
-    user_prompt = (
-        f"【项目概述与招标要求】\n{analysis_json}\n\n"
-        f"【企业信息】\n{company_text}\n\n"
-        f"【标书提纲】\n{outline_str}\n\n"
-        f"【已生成的上一章节标题】\n{prev_titles_str}\n\n"
-        f"【当前章节】\n第 {chapter_index}/{total_chapters} 章：{chapter_title}\n"
-        f"{ref_section}\n\n"
-        f"请撰写该章节的正文内容。"
-    )
+    messages = [
+        {"role": "system", "content": BID_CHAPTER_SYSTEM},
+        {"role": "user", "content": f"【项目概述与招标要求】\n{analysis_json}"},
+        {"role": "user", "content": f"【企业信息】\n{company_text}"},
+        {"role": "user", "content": (
+            f"【完整提纲】\n{outline_str}\n"
+            f"{ref_section}\n\n"
+            f"【已生成的上一章节标题】\n{prev_titles_str}\n\n"
+            f"---\n\n"
+            f"【任务】\n"
+            f"请撰写第 {chapter_index}/{total_chapters} 章的正文内容。\n"
+            f"章节：{chapter_title}"
+        )},
+    ]
 
     async with httpx.AsyncClient(timeout=300.0) as client:
         async with client.stream(
@@ -371,10 +390,7 @@ async def generate_chapter_stream(
             },
             json={
                 "model": DEEPSEEK_MODEL,
-                "messages": [
-                    {"role": "system", "content": BID_CHAPTER_SYSTEM},
-                    {"role": "user", "content": user_prompt},
-                ],
+                "messages": messages,
                 "temperature": 0.3,
                 "stream": True,
             },
@@ -427,6 +443,7 @@ async def _generate_single_chapter_stream(
         f"【已生成的相关章节】\n{existing_str}\n"
         f"{ref_section}\n\n"
         f"---\n\n"
+        f"【任务】\n"
         f"请撰写以下章节的正文内容（不含章节标题）：\n"
         f"章节：{leaf['full_title']}\n"
         f"写作要点：{leaf.get('description', '')}\n"
@@ -445,8 +462,8 @@ async def _generate_single_chapter_stream(
                 "model": DEEPSEEK_MODEL,
                 "messages": [
                     {"role": "system", "content": BID_CHAPTER_SYSTEM},
-                    {"role": "user", "content": analysis_json},
-                    {"role": "user", "content": company_text},
+                    {"role": "user", "content": f"【招标分析】\n{analysis_json}"},
+                    {"role": "user", "content": f"【企业信息】\n{company_text}"},
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.3,
