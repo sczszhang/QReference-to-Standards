@@ -43,3 +43,9 @@ class TestNormalizeRequirements:
     def test_normalize_empty(self):
         from app.services.bid_service import _normalize_requirements
         assert _normalize_requirements([], "SC") == []
+
+    def test_normalize_none_text(self):
+        from app.services.bid_service import _normalize_requirements
+        items = [{"id": "SC1", "text": None}]
+        result = _normalize_requirements(items, "SC")
+        assert result[0]["text"] == ""

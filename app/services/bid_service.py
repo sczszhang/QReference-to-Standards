@@ -24,7 +24,7 @@ def _normalize_requirements(items: list, prefix: str) -> list:
         elif isinstance(item, dict):
             result.append({
                 "id": item.get("id", f"{prefix}{i+1}"),
-                "text": item.get("text", ""),
+                "text": item.get("text") or "",
             })
     return result
 
