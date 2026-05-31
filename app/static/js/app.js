@@ -3846,21 +3846,33 @@ function displayBidAnalysis(data) {
     { label: '预算金额', key: 'budget', type: 'text' },
     { label: '工期', key: 'duration', type: 'text' },
     { label: '资质要求', key: 'qualification_requirements', type: 'list' },
-    { label: '评分标准', key: 'scoring_criteria', type: 'list' },
-    { label: '技术需求', key: 'technical_requirements', type: 'list' },
+    { label: '评分标准', key: 'scoring_criteria', type: 'list_with_id' },
+    { label: '技术需求', key: 'technical_requirements', type: 'list_with_id' },
     { label: '提交要求', key: 'submission_requirements', type: 'list' },
   ];
 
   let html = '';
   for (const f of fields) {
     const val = data[f.key];
-    if ((f.type === 'list' && val && val.length) || (f.type === 'text' && val)) {
+    if ((f.type === 'list' && val && val.length) || (f.type === 'list_with_id' && val && val.length) || (f.type === 'text' && val)) {
       html += `<div class="bid-analysis-field">
         <div class="bid-analysis-label">${f.label}</div>
         <div class="bid-analysis-value" data-key="${f.key}">`;
       if (f.type === 'list') {
         html += `<ul style="margin:0;padding-left:20px">`;
         val.forEach(v => { html += `<li>${escapeHtml(v)}</li>`; });
+        html += `</ul>`;
+      } else if (f.type === 'list_with_id') {
+        html += `<ul style="margin:0;padding-left:20px">`;
+        val.forEach(v => {
+          const text = typeof v === 'string' ? v : v.text || '';
+          const id = typeof v === 'string' ? '' : v.id || '';
+          html += `<li>`;
+          if (id) {
+            html += `<span style="font-size:10px;padding:1px 5px;border-radius:3px;background:var(--info);color:#fff;margin-right:6px;font-weight:600">${escapeHtml(id)}</span>`;
+          }
+          html += `${escapeHtml(text)}</li>`;
+        });
         html += `</ul>`;
       } else {
         html += escapeHtml(val);
