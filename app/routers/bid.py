@@ -27,8 +27,10 @@ from app.services.bid_service import (
     analyze_bid_document,
     generate_outline,
     generate_chapter_stream,
+    generate_all_chapters,
     get_company_info,
     strip_meta_commentary,
+    _flatten_leaf_nodes,
 )
 from app.services.bid_session_manager import BidSessionManager
 from app.services.pdf_text_extractor import extract_text
@@ -170,6 +172,55 @@ async def generate_bid_chapter(
         # Clean up and save
         cleaned = strip_meta_commentary(full_content)
         session_manager.add_chapter(req.session_id, req.chapter_title, cleaned)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@router.post("/generate-all")
+async def generate_all_chapters_endpoint(
+    req: BidChapterRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Generate all chapters concurrently via SSE."""
+    session = session_manager.get_session(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    company_info_dict = get_company_info()
+    outline = session.get("outline", [])
+    analysis = session.get("analysis", {})
+    reference_text = session.get("reference_text", "")
+
+    async def event_generator():
+        full_content_by_id = {}
+
+        async for event in generate_all_chapters(
+            outline=outline,
+            analysis=analysis,
+            company_info_dict=company_info_dict,
+            reference_text=reference_text,
+        ):
+            yield event
+            # Track content for saving
+            try:
+                data = json.loads(event[6:] if event.startswith("data: ") else event)
+                if data.get("all_done"):
+                    # Save all chapters
+                    leaves = _flatten_leaf_nodes(outline)
+                    for leaf in leaves:
+                        content = full_content_by_id.get(leaf["id"], "")
+                        if content:
+                            cleaned = strip_meta_commentary(content)
+                            session_manager.add_chapter(req.session_id, leaf["full_title"], cleaned)
+                elif data.get("node_id") and data.get("chunk"):
+                    full_content_by_id.setdefault(data["node_id"], "")
+                    full_content_by_id[data["node_id"]] += data["chunk"]
+            except (json.JSONDecodeError, IndexError, KeyError):
+                pass
 
     return StreamingResponse(
         event_generator(),

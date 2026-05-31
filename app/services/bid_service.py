@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import AsyncGenerator, List, Optional
@@ -396,6 +397,154 @@ async def generate_chapter_stream(
                             yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
                     except (json.JSONDecodeError, KeyError):
                         continue
+
+
+async def _generate_single_chapter_stream(
+    leaf: dict,
+    analysis_json: str,
+    company_text: str,
+    outline_json: str,
+    content_map: dict,
+    reference_text: str = "",
+) -> AsyncGenerator[str, None]:
+    """Generate a single leaf chapter with streaming from the DeepSeek API.
+
+    Yields raw content chunks (not SSE formatted).
+    """
+    existing_ids = list(content_map.keys())
+    existing_titles_lines = []
+    for lf in _flatten_leaf_nodes(json.loads(outline_json) if isinstance(outline_json, str) else outline_json):
+        if lf['id'] in existing_ids and content_map.get(lf['id']):
+            existing_titles_lines.append(f"- {lf['full_title']}")
+    existing_str = "\n".join(existing_titles_lines) if existing_titles_lines else "（尚无已生成章节）"
+
+    ref_section = ""
+    if reference_text:
+        ref_section = f"\n\n【参考标书风格参考】\n{reference_text[:4000]}"
+
+    user_prompt = (
+        f"【完整提纲】\n{outline_json}\n\n"
+        f"【已生成的相关章节】\n{existing_str}\n"
+        f"{ref_section}\n\n"
+        f"---\n\n"
+        f"请撰写以下章节的正文内容（不含章节标题）：\n"
+        f"章节：{leaf['full_title']}\n"
+        f"写作要点：{leaf.get('description', '')}\n"
+        f"对应招标要求：{leaf.get('source_requirement_id', '无')}"
+    )
+
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        async with client.stream(
+            "POST",
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": [
+                    {"role": "system", "content": BID_CHAPTER_SYSTEM},
+                    {"role": "user", "content": analysis_json},
+                    {"role": "user", "content": company_text},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.3,
+                "stream": True,
+            },
+        ) as response:
+            if response.status_code != 200:
+                return
+
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data = line[6:]
+                    if data.strip() == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(data)
+                        chunk = parsed["choices"][0]["delta"].get("content", "")
+                        if chunk:
+                            yield chunk
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+
+
+async def generate_all_chapters(
+    outline: list,
+    analysis: dict,
+    company_info_dict: dict,
+    reference_text: str = "",
+    max_concurrent: int = 4,
+) -> AsyncGenerator[str, None]:
+    """Generate all chapters concurrently. Yields SSE events.
+
+    Strategy: group leaves by parent, process groups sequentially,
+    leaves within each group concurrently.
+    """
+    if not DEEPSEEK_API_KEY:
+        yield f"data: {json.dumps({'error': 'DeepSeek API 未配置'})}\n\n"
+        return
+
+    company_text = _format_company_info_for_prompt(company_info_dict)
+    analysis_json = json.dumps(analysis, ensure_ascii=False, indent=2, default=str)
+    outline_json = json.dumps(outline, ensure_ascii=False, indent=2, default=str)
+
+    leaves = _flatten_leaf_nodes(outline)
+    total = len(leaves)
+    if total == 0:
+        yield f"data: {json.dumps({'error': '没有可生成的章节'})}\n\n"
+        return
+
+    # Group leaves by parent id (first segment of id before last dot)
+    groups = {}
+    for leaf in leaves:
+        parent_key = leaf["id"].rpartition(".")[0] if "." in leaf["id"] else leaf["id"]
+        groups.setdefault(parent_key, []).append(leaf)
+
+    completed = 0
+    content_map = {}
+
+    # Process groups sequentially
+    for group_key in sorted(groups.keys(), key=lambda k: [int(x) for x in k.split(".")]):
+        group_leaves = groups[group_key]
+        semaphore = asyncio.Semaphore(max_concurrent)
+
+        async def generate_one(leaf: dict) -> dict:
+            nonlocal completed
+            chapter_content = ""
+            async with semaphore:
+                try:
+                    async for chunk in _generate_single_chapter_stream(
+                        leaf=leaf,
+                        analysis_json=analysis_json,
+                        company_text=company_text,
+                        outline_json=outline_json,
+                        content_map=content_map,
+                        reference_text=reference_text,
+                    ):
+                        chapter_content += chunk
+                        yield f"data: {json.dumps({'chunk': chunk, 'node_id': leaf['id'], 'done': False})}\n\n"
+                except Exception as e:
+                    logger.exception(f"Failed to generate {leaf['full_title']}")
+                    chapter_content = f"【生成失败: {e}】"
+
+                content_map[leaf["id"]] = chapter_content
+                completed += 1
+                yield f"data: {json.dumps({'progress': completed / total, 'completed': completed, 'total': total, 'node_id': leaf['id'], 'done': True})}\n\n"
+
+        # Launch all leaves in this group concurrently
+        tasks = []
+        for leaf in group_leaves:
+            tasks.append(generate_one(leaf))
+
+        # Collect results as they complete
+        for coro in asyncio.as_completed(tasks):
+            async for item in await coro:
+                yield item
+
+    # All done
+    yield f"data: {json.dumps({'progress': 1.0, 'completed': total, 'total': total, 'all_done': True})}\n\n"
 
 
 def strip_meta_commentary(text: str) -> str:

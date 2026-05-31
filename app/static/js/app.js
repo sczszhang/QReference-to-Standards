@@ -1,9 +1,15 @@
 // ── API 基础配置 ──
 const API = {
-  async request(method, path, body = null) {
-    const headers = { 'Content-Type': 'application/json' };
-    const opts = { method, headers, credentials: 'include' };
-    if (body) opts.body = JSON.stringify(body);
+  async request(method, path, body = null, isFormData = false) {
+    const opts = { method, credentials: 'include' };
+    if (body) {
+      if (isFormData) {
+        opts.body = body;  // FormData — let browser set Content-Type with boundary
+      } else {
+        opts.headers = { 'Content-Type': 'application/json' };
+        opts.body = JSON.stringify(body);
+      }
+    }
     const resp = await fetch(path, opts);
     if (resp.status === 401) {
       localStorage.removeItem('user');
@@ -735,8 +741,8 @@ async function initSearchPage() {
     overlay.innerHTML = `
       <div class="feedback-modal" style="width:540px">
         <h3>提交纠错</h3>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;padding:10px 14px;background:var(--bg);border-radius:8px;border:1px solid var(--border-subtle)">
-          <div style="font-weight:600;color:var(--accent-soft);margin-bottom:4px">${escapeHtml(source)} ${escapeHtml(clauseInfo)}</div>
+        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;padding:10px 14px;background:var(--bg);border:1px solid var(--border)">
+          <div style="font-weight:600;color:var(--accent);margin-bottom:4px">${escapeHtml(source)} ${escapeHtml(clauseInfo)}</div>
         </div>
         <div class="form-group">
           <label>请选择错误的文字 <span style="font-weight:400;color:var(--text-muted)">（在下方内容中用鼠标选中错误的部分）</span></label>
@@ -870,19 +876,29 @@ async function initSearchPage() {
     });
   }
 
-  function renderCatalog(data) {
-    if (!data.groups || data.groups.length === 0) {
-      document.getElementById('catalog-content').innerHTML = '<p style="color:var(--text-muted);font-size:14px">暂无已处理的规范文档</p>';
-      return;
-    }
-    let html = `<p style="font-size:12px;color:var(--text-muted);margin-bottom:16px;font-family:var(--font-mono)">共 ${data.total} 部规范</p>`;
-    for (const group of data.groups) {
-      html += `<div class="catalog-group">`;
-      html += `<span class="catalog-group-header">${escapeHtml(group.prefix)}</span>`;
-      html += `<span style="font-size:11px;color:var(--text-muted);margin-left:6px;font-family:var(--font-mono)">${group.documents.length} 部</span>`;
-      for (const doc of group.documents) {
+  // Catalog collapse & pagination state
+  const _catState = { expanded: {}, page: {} };
+  const _CAT_PAGE_SIZE = 20;
+
+  function _renderGroup(prefix, docs) {
+    const page = _catState.page[prefix] || 1;
+    const expanded = _catState.expanded[prefix] || false;
+    const totalPages = Math.ceil(docs.length / _CAT_PAGE_SIZE) || 1;
+    const start = (page - 1) * _CAT_PAGE_SIZE;
+    const pageDocs = docs.slice(start, start + _CAT_PAGE_SIZE);
+
+    let html = `<div class="catalog-group">`;
+    // Clickable header
+    html += `<div class="catalog-group-header" onclick="window._toggleCatGroup('${prefix}')" style="cursor:pointer">`;
+    html += `<span class="catalog-arrow">${expanded ? '▾' : '▸'}</span>`;
+    html += `<span>${escapeHtml(prefix)}</span>`;
+    html += `<span class="catalog-count">${docs.length} 部</span>`;
+    html += `</div>`;
+
+    if (expanded) {
+      for (const doc of pageDocs) {
         html += `
-          <div class="catalog-item" onclick="searchByDoc('${escapeHtml(doc.title)}')">
+          <div class="catalog-item" onclick="window.searchByDoc('${escapeHtml(doc.title)}')">
             <div>
               <span class="doc-title">${escapeHtml(doc.title)}</span>
               <span class="doc-code">${escapeHtml(doc.code || '')}</span>
@@ -891,7 +907,50 @@ async function initSearchPage() {
           </div>
         `;
       }
-      html += `</div>`;
+      // Pagination
+      if (totalPages > 1) {
+        html += `<div class="catalog-pagination">`;
+        html += `<button class="btn btn-ghost btn-xs" onclick="window._catPage('${prefix}', ${page - 1})" ${page <= 1 ? 'disabled' : ''}>上一页</button>`;
+        html += `<span class="catalog-page-info">${page}/${totalPages}</span>`;
+        html += `<button class="btn btn-ghost btn-xs" onclick="window._catPage('${prefix}', ${page + 1})" ${page >= totalPages ? 'disabled' : ''}>下一页</button>`;
+        html += `</div>`;
+      }
+    }
+    html += `</div>`;
+    return html;
+  }
+
+  window._toggleCatGroup = (prefix) => {
+    _catState.expanded[prefix] = !_catState.expanded[prefix];
+    if (_catState.expanded[prefix]) _catState.page[prefix] = 1;
+    _rerenderCatalog();
+  };
+
+  window._catPage = (prefix, p) => {
+    _catState.page[prefix] = p;
+    _rerenderCatalog();
+  };
+
+  let _cachedCatalogData = null;
+
+  function _rerenderCatalog() {
+    if (!_cachedCatalogData) return;
+    let html = `<p style="font-size:12px;color:var(--text-muted);margin-bottom:16px;font-family:var(--font-mono)">共 ${_cachedCatalogData.total} 部规范</p>`;
+    for (const group of _cachedCatalogData.groups) {
+      html += _renderGroup(group.prefix, group.documents);
+    }
+    document.getElementById('catalog-content').innerHTML = html;
+  }
+
+  function renderCatalog(data) {
+    _cachedCatalogData = data;
+    if (!data.groups || data.groups.length === 0) {
+      document.getElementById('catalog-content').innerHTML = '<p style="color:var(--text-muted);font-size:14px">暂无已处理的规范文档</p>';
+      return;
+    }
+    let html = `<p style="font-size:12px;color:var(--text-muted);margin-bottom:16px;font-family:var(--font-mono)">共 ${data.total} 部规范</p>`;
+    for (const group of data.groups) {
+      html += _renderGroup(group.prefix, group.documents);
     }
     document.getElementById('catalog-content').innerHTML = html;
   }
@@ -1385,7 +1444,7 @@ async function initAdminPage() {
     }
     const correctionHtml = fb.correction ? escapeHtml(fb.correction) : '(无)';
     const selectedHtml = selectedText
-      ? `<p style="margin-top:12px"><strong>用户选中的文字：</strong></p><p style="background:var(--accent-dim);color:var(--accent-soft);padding:8px 12px;border-radius:6px;margin-top:4px;font-size:13px">${escapeHtml(selectedText)}</p>`
+      ? `<p style="margin-top:12px"><strong>用户选中的文字：</strong></p><p style="background:var(--accent-dim);color:var(--accent);padding:8px 12px;margin-top:4px;font-size:13px">${escapeHtml(selectedText)}</p>`
       : '';
     document.getElementById('fd-correction').innerHTML = correctionHtml + selectedHtml;
 
@@ -1554,6 +1613,16 @@ function initMdReviewModule() {
     if (mdReviewState.dirty) {
       e.preventDefault();
       e.returnValue = '有未保存的修改';
+    }
+  });
+
+  // ── Company Info ──
+  document.querySelector('[data-tab="company"]')?.addEventListener('click', () => {
+    // Init on first visit
+    if (!window._companyInfoInited) {
+      window._companyInfoInited = true;
+      // Defer to next tick to allow tab switch
+      setTimeout(initCompanyInfo, 50);
     }
   });
 }
@@ -2428,7 +2497,7 @@ function renderTableEditorGrid() {
             const val = escapeHtml(rows[i][j] || '');
             const isMerged = cellInfo.isStart;
             const borderStyle = isMerged
-                ? 'border:2px solid var(--accent-soft)'
+                ? 'border:2px solid var(--accent)'
                 : 'border:1px solid var(--border)';
 
             let tdAttrs = '';
@@ -2681,8 +2750,12 @@ function switchMainTab(tab) {
   document.querySelectorAll('.tab-content-section').forEach(section => {
     section.style.display = section.id === 'tab-' + tab ? '' : 'none';
   });
-  if (tab === 'writing') {
+  // Only initialize chat on first visit; preserve state on return from other tabs
+  if (tab === 'writing' && !_wbInitialized) {
     initChat();
+  }
+  if (tab === 'bid' && !_bidInitialized) {
+    initBidPage();
   }
 }
 
@@ -2944,6 +3017,8 @@ function typeLabel(type) {
 let wbCurrentSessionId = null;
 let wbCurrentState = 'chatting'; // chatting | outline | draft
 let wbCurrentOutline = [];
+let wbHasDraft = false;
+let _wbInitialized = false;
 
 function showLoading(text) {
   const overlay = document.getElementById('wb-loading-overlay');
@@ -2967,6 +3042,8 @@ function initChat() {
   wbCurrentSessionId = null;
   wbCurrentState = 'chatting';
   wbCurrentOutline = [];
+  wbHasDraft = false;
+  _wbInitialized = true;
   const outlineCard = document.getElementById('outline-card');
   if (outlineCard) outlineCard.style.display = 'none';
   const chatView = document.getElementById('chat-view');
@@ -2975,7 +3052,10 @@ function initChat() {
   if (draftView) draftView.style.display = 'none';
 
   // Show welcome message
-  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。');
+  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。\n\n我会逐步问你几个问题（文种、主题、用途等），然后帮你生成提纲和完整文稿。\n\n上方已设置默认字数为1500字，你也可以按需调整风格和字数。');
+
+  // Set initial textarea height now that it's visible
+  autoResizeChatInput();
 }
 
 function appendMessage(role, text) {
@@ -3052,13 +3132,17 @@ async function sendChatMessage() {
 }
 
 // Auto-resize textarea and Enter key handler
+function autoResizeChatInput() {
+  const el = document.getElementById('chat-input');
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+}
+
 document.addEventListener('DOMContentLoaded', function() {
   const chatInput = document.getElementById('chat-input');
   if (chatInput) {
-    chatInput.addEventListener('input', function() {
-      this.style.height = 'auto';
-      this.style.height = Math.min(this.scrollHeight, 120) + 'px';
-    });
+    chatInput.addEventListener('input', autoResizeChatInput);
     chatInput.addEventListener('keydown', function(e) {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -3075,6 +3159,15 @@ function showOutlineCard(outline) {
   const itemsEl = document.getElementById('outline-items');
   if (!card || !itemsEl) return;
   itemsEl.innerHTML = '';
+
+  // Sync chat settings to outline card
+  const chatWc = document.getElementById('chat-word-count');
+  const cardWc = document.getElementById('wb-word-count');
+  if (chatWc && cardWc) cardWc.value = chatWc.value;
+
+  const chatStyle = document.getElementById('chat-style-preset');
+  const cardStyle = document.getElementById('wb-style-preset');
+  if (chatStyle && cardStyle) cardStyle.value = chatStyle.value;
 
   outline.forEach((item, i) => {
     const div = document.createElement('div');
@@ -3118,37 +3211,105 @@ async function confirmOutline() {
     return;
   }
 
+  // Read word count and style preset
+  const wcInput = document.getElementById('wb-word-count');
+  const wordCount = wcInput ? parseInt(wcInput.value) || 1500 : 1500;
+  const spSelect = document.getElementById('wb-style-preset');
+  const stylePreset = spSelect ? spSelect.value : '';
+
   const outlineCard = document.getElementById('outline-card');
   if (outlineCard) outlineCard.style.display = 'none';
-  showLoading('正在检索参考资料并生成初稿...');
 
+  // Show draft editor immediately with loading state
+  const editor = document.getElementById('draft-editor');
+  if (editor) editor.innerHTML = '<p style="color:var(--text-muted)"><em>AI 正在生成文稿...</em></p>';
+
+  const chatView = document.getElementById('chat-view');
+  if (chatView) chatView.style.display = 'none';
+  const draftView = document.getElementById('draft-view');
+  if (draftView) draftView.style.display = 'flex';
+
+  const titleEl = document.getElementById('draft-title');
+  if (titleEl) titleEl.textContent = '正在生成...';
+
+  wbCurrentState = 'draft';
+  wbCurrentOutline = outline;
+
+  try {
+    // Try streaming first
+    const resp = await fetch('/api/writing/generate-draft-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ session_id: wbCurrentSessionId, outline: outline, word_count: wordCount, style_preset: stylePreset }),
+    });
+
+    wbWordCount = wordCount;
+
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let fullText = '';
+
+    if (editor) editor.innerHTML = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const data = JSON.parse(line.slice(6));
+            if (data.done) break;
+            if (data.chunk) {
+              fullText += data.chunk;
+              if (editor) {
+                editor.innerHTML = fullText;
+              }
+            }
+          } catch (e) { /* skip */ }
+        }
+      }
+    }
+
+    if (fullText) {
+      if (titleEl) titleEl.textContent = fullText.split('\n')[0].substring(0, 30) || '未命名文稿';
+      wbHasDraft = true;
+      showToast('文稿已生成', 'success');
+    } else {
+      // Fallback to non-streaming
+      await confirmOutlineFallback(outline, wordCount, stylePreset);
+    }
+  } catch (e) {
+    // Fallback to non-streaming
+    await confirmOutlineFallback(outline, wordCount, stylePreset);
+  }
+}
+
+async function confirmOutlineFallback(outline, wordCount, stylePreset) {
   try {
     const draftResp = await API.request('POST', `/api/writing/chat/${wbCurrentSessionId}/confirm-outline`, {
       session_id: wbCurrentSessionId,
       outline: outline,
+      word_count: wordCount,
+      style_preset: stylePreset,
     });
-
-    wbCurrentState = 'draft';
-    wbCurrentOutline = outline;
 
     const editor = document.getElementById('draft-editor');
     if (editor) editor.innerHTML = escapeHtml(draftResp.final_text || '').replace(/\n/g, '<br>');
 
-    const chatView = document.getElementById('chat-view');
-    if (chatView) chatView.style.display = 'none';
-    const draftView = document.getElementById('draft-view');
-    if (draftView) draftView.style.display = 'flex';
-
     const titleEl = document.getElementById('draft-title');
-    if (titleEl) {
-      titleEl.textContent = draftResp.final_text ? draftResp.final_text.split('\n')[0].substring(0, 30) : '未命名文稿';
-    }
+    if (titleEl) titleEl.textContent = draftResp.final_text ? draftResp.final_text.split('\n')[0].substring(0, 30) : '未命名文稿';
 
+    wbHasDraft = true;
     showToast('文稿已生成', 'success');
   } catch (e) {
     showToast('生成失败: ' + e.message, 'error');
-  } finally {
-    hideLoading();
   }
 }
 
@@ -3161,10 +3322,45 @@ async function regenerateOutline() {
 // ── Draft View ──
 
 function backToChat() {
+  // Hide draft and outline card
   const draftView = document.getElementById('draft-view');
   if (draftView) draftView.style.display = 'none';
+  const outlineCard = document.getElementById('outline-card');
+  if (outlineCard) outlineCard.style.display = 'none';
+  // Show chat view (messages are preserved in DOM)
   const chatView = document.getElementById('chat-view');
   if (chatView) chatView.style.display = 'flex';
+  // Reset state so next outline flows properly
+  wbCurrentState = 'chatting';
+  // Show resume-editing button if draft exists
+  updateDraftResumeButton();
+}
+
+function updateDraftResumeButton() {
+  const chatHeader = document.querySelector('.chat-header');
+  if (!chatHeader) return;
+  let btn = document.getElementById('resume-draft-btn');
+  if (wbHasDraft) {
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'resume-draft-btn';
+      btn.className = 'btn btn-ghost btn-sm';
+      btn.textContent = '继续编辑文稿';
+      btn.onclick = resumeDraft;
+      chatHeader.appendChild(btn);
+    }
+    btn.style.display = '';
+  } else if (btn) {
+    btn.style.display = 'none';
+  }
+}
+
+function resumeDraft() {
+  const draftView = document.getElementById('draft-view');
+  const chatView = document.getElementById('chat-view');
+  if (draftView) draftView.style.display = 'flex';
+  if (chatView) chatView.style.display = 'none';
+  wbCurrentState = 'draft';
 }
 
 function startNewChat() {
@@ -3194,7 +3390,7 @@ document.addEventListener('selectionchange', function() {
       _polishFloatBtn = document.createElement('button');
       _polishFloatBtn.className = 'btn btn-primary btn-sm';
       _polishFloatBtn.textContent = 'AI 润色';
-      _polishFloatBtn.style.cssText = 'position:fixed;z-index:200;padding:4px 12px;font-size:13px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.15);';
+      _polishFloatBtn.style.cssText = 'position:fixed;z-index:200;padding:4px 12px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,0.15);';
       _polishFloatBtn.onclick = function() {
         const text = getSelectedText();
         if (text) polishSelection(text);
@@ -3278,7 +3474,7 @@ function showPolishPopup(resp) {
     });
   } else {
     html = `<p>润色完成，无明显修改建议。</p>`;
-    html += `<div style="margin-top:12px;padding:12px;background:var(--bg);border-radius:8px;">${escapeHtml(resp.polished_text).replace(/\n/g, '<br>')}</div>`;
+    html += `<div style="margin-top:12px;padding:12px;background:var(--bg);">${escapeHtml(resp.polished_text).replace(/\n/g, '<br>')}</div>`;
   }
 
   diffEl.innerHTML = html;
@@ -3304,6 +3500,14 @@ function execDraftCmd(command, value) {
   document.getElementById('draft-editor').focus();
 }
 
+function exportWorkbenchMarkdown() {
+  if (!wbCurrentSessionId) {
+    showToast('无活动会话', 'error');
+    return;
+  }
+  window.location.href = `/api/writing/${wbCurrentSessionId}/download-md`;
+}
+
 function exportWorkbenchWord() {
   if (!wbCurrentSessionId) {
     showToast('无活动会话', 'error');
@@ -3311,3 +3515,845 @@ function exportWorkbenchWord() {
   }
   window.location.href = `/api/writing/${wbCurrentSessionId}/download`;
 }
+
+// ── Humanize (去AI化) ──
+
+let _humanizedText = '';
+
+function openHumanizePopup() {
+  const popup = document.getElementById('humanize-popup');
+  const backdrop = document.getElementById('humanize-popup-backdrop');
+  const resultSection = document.getElementById('humanize-result-section');
+  if (popup) popup.style.display = 'flex';
+  if (backdrop) backdrop.style.display = 'block';
+  if (resultSection) resultSection.style.display = 'none';
+  // Pre-fill with editor content if available
+  const editor = document.getElementById('draft-editor');
+  const input = document.getElementById('humanize-input');
+  if (editor && input && !input.value.trim()) {
+    input.value = editor.innerText || '';
+  }
+  // Escape to close
+  document.addEventListener('keydown', _humanizeEscHandler = (e) => {
+    if (e.key === 'Escape') closeHumanizePopup();
+  });
+}
+
+function closeHumanizePopup() {
+  const popup = document.getElementById('humanize-popup');
+  const backdrop = document.getElementById('humanize-popup-backdrop');
+  if (popup) popup.style.display = 'none';
+  if (backdrop) backdrop.style.display = 'none';
+  if (_humanizeEscHandler) {
+    document.removeEventListener('keydown', _humanizeEscHandler);
+    _humanizeEscHandler = null;
+  }
+}
+
+async function fetchMetrics(text) {
+  try {
+    const data = await API.request('POST', '/api/writing/metrics', { text });
+    return data;
+  } catch { return null; }
+}
+
+function displayMetrics(metricsBefore, metricsAfter) {
+  const el = document.getElementById('humanize-metrics');
+  if (!el || !metricsBefore || !metricsAfter) return;
+  el.style.display = 'block';
+  const fields = {
+    'hm-burstiness': ['burstiness', v => v.toFixed(4)],
+    'hm-vocab': ['vocabulary_diversity', v => v.toFixed(1)],
+    'hm-sentences': ['sentence_count', v => v],
+    'hm-avg-len': ['avg_sentence_length', v => v.toFixed(1)],
+  };
+  for (const [id, [key, fmt]] of Object.entries(fields)) {
+    const beforeEl = document.getElementById(`${id}-before`);
+    const afterEl = document.getElementById(`${id}-after`);
+    if (beforeEl && afterEl) {
+      beforeEl.textContent = fmt(metricsBefore[key] ?? 0);
+      afterEl.textContent = fmt(metricsAfter[key] ?? 0);
+      const bv = metricsBefore[key] ?? 0;
+      const av = metricsAfter[key] ?? 0;
+      if (av > bv) {
+        afterEl.style.color = 'var(--accent, #d35400)';
+      } else if (av < bv) {
+        afterEl.style.color = '#e74c3c';
+      } else {
+        afterEl.style.color = '';
+      }
+    }
+  }
+}
+
+async function doHumanize() {
+  const input = document.getElementById('humanize-input');
+  const mode = document.getElementById('humanize-mode');
+  const btn = document.getElementById('humanize-btn');
+  if (!input || !input.value.trim()) {
+    showToast('请输入文本', 'error');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '处理中...';
+
+  const resultSection = document.getElementById('humanize-result-section');
+  const metricsEl = document.getElementById('humanize-metrics');
+  const resultEl = document.getElementById('humanize-result');
+  const originalEl = document.getElementById('humanize-original');
+
+  if (originalEl) originalEl.textContent = input.value;
+  if (resultEl) resultEl.textContent = '';
+  if (resultSection) resultSection.style.display = 'block';
+  if (metricsEl) metricsEl.style.display = 'none';
+
+  // Fetch baseline metrics
+  const metricsBefore = await fetchMetrics(input.value);
+
+  try {
+    // First try streaming
+    const resp = await fetch('/api/writing/humanize-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ text: input.value, mode: mode.value }),
+    });
+
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let fullText = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const data = JSON.parse(line.slice(6));
+            if (data.error) {
+              showToast(data.error, 'error');
+              return await doHumanizeFallback(input.value, mode.value);
+            }
+            if (data.done) break;
+            if (data.chunk) {
+              fullText += data.chunk;
+              if (resultEl) resultEl.textContent = fullText;
+            }
+          } catch (e) { /* skip */ }
+        }
+      }
+    }
+
+    if (fullText) {
+      _humanizedText = fullText;
+      const metricsAfter = await fetchMetrics(fullText);
+      displayMetrics(metricsBefore, metricsAfter);
+      showToast('处理完成', 'success');
+    } else {
+      await doHumanizeFallback(input.value, mode.value);
+    }
+  } catch (e) {
+    await doHumanizeFallback(input.value, mode.value);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始去AI化';
+  }
+}
+
+async function doHumanizeFallback(text, mode) {
+  const resultEl = document.getElementById('humanize-result');
+  try {
+    const data = await API.request('POST', '/api/writing/humanize', { text, mode });
+    if (data.error) {
+      showToast(data.error, 'error');
+      return;
+    }
+    if (resultEl) resultEl.textContent = data.humanized_text;
+    _humanizedText = data.humanized_text;
+    if (data.metrics_before && data.metrics_after) {
+      displayMetrics(data.metrics_before, data.metrics_after);
+    }
+    showToast('处理完成', 'success');
+  } catch (e) {
+    showToast('处理失败: ' + e.message, 'error');
+  }
+}
+
+function copyHumanizeResult() {
+  if (!_humanizedText) {
+    showToast('没有可复制的内容', 'error');
+    return;
+  }
+  navigator.clipboard.writeText(_humanizedText).then(() => {
+    showToast('已复制到剪贴板', 'success');
+  }).catch(() => {
+    showToast('复制失败', 'error');
+  });
+}
+
+function applyHumanizeResult() {
+  if (!_humanizedText) {
+    showToast('没有可应用的内容', 'error');
+    return;
+  }
+  const editor = document.getElementById('draft-editor');
+  if (editor) {
+    editor.innerHTML = escapeHtml(_humanizedText).replace(/\n/g, '<br>');
+  }
+  closeHumanizePopup();
+  showToast('已应用到编辑器', 'success');
+}
+
+
+// ═══════════════════════════════════════════
+// BID WORKBENCH
+// ═══════════════════════════════════════════
+
+let _bidInitialized = false;
+let _bidSessionId = null;
+let _bidFiles = [];
+let _bidAnalysis = null;
+let _bidOutline = [];
+let _bidGenerating = false;
+
+function initBidPage() {
+  if (_bidInitialized) return;
+  _bidInitialized = true;
+  _bidSessionId = null;
+  _bidFiles = [];
+  _bidAnalysis = null;
+  _bidOutline = [];
+  _bidGenerating = false;
+
+  // Upload zone events
+  const zone = document.getElementById('bid-upload-zone');
+  const input = document.getElementById('bid-file-input');
+  if (!zone || !input) return;
+
+  zone.addEventListener('click', () => input.click());
+
+  zone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    zone.style.borderColor = 'var(--accent)';
+    zone.style.background = 'rgba(249,115,22,0.05)';
+  });
+  zone.addEventListener('dragleave', () => {
+    zone.style.borderColor = '';
+    zone.style.background = '';
+  });
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    zone.style.borderColor = '';
+    zone.style.background = '';
+    if (e.dataTransfer.files.length) {
+      addBidFiles(e.dataTransfer.files);
+    }
+  });
+
+  input.addEventListener('change', () => {
+    if (input.files.length) {
+      addBidFiles(input.files);
+      input.value = '';
+    }
+  });
+
+  // Reset
+  document.getElementById('bid-step-upload').style.display = '';
+  document.getElementById('bid-step-analysis').style.display = 'none';
+  document.getElementById('bid-step-outline').style.display = 'none';
+  document.getElementById('bid-step-generating').style.display = 'none';
+}
+
+function addBidFiles(files) {
+  for (const f of files) {
+    _bidFiles.push(f);
+  }
+  renderBidFileList();
+  document.getElementById('bid-analyze-btn').disabled = _bidFiles.length === 0;
+}
+
+function removeBidFile(idx) {
+  _bidFiles.splice(idx, 1);
+  renderBidFileList();
+  document.getElementById('bid-analyze-btn').disabled = _bidFiles.length === 0;
+}
+
+function renderBidFileList() {
+  const container = document.getElementById('bid-file-list');
+  if (!container) return;
+  if (_bidFiles.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+  let html = '<div style="display:flex;flex-direction:column;gap:8px;margin-top:16px">';
+  _bidFiles.forEach((f, i) => {
+    const role = i === 0 ? '招标文件' : '参考标书';
+    html += `<div style="display:flex;align-items:center;gap:12px;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:13px">
+      <span style="font-size:11px;padding:2px 6px;border-radius:4px;background:${i === 0 ? 'var(--accent)' : 'var(--info)'};color:#fff;white-space:nowrap">${role}</span>
+      <span style="flex:1;color:var(--text-primary)">${escapeHtml(f.name)}</span>
+      <span style="color:var(--text-muted);font-size:12px">${(f.size / 1024).toFixed(0)} KB</span>
+      <button class="btn btn-ghost btn-xs" onclick="removeBidFile(${i})" style="color:var(--danger)">移除</button>
+    </div>`;
+  });
+  html += '</div>';
+  container.innerHTML = html;
+}
+
+async function startBidAnalysis() {
+  if (_bidFiles.length === 0) {
+    showToast('请先上传文件', 'error');
+    return;
+  }
+
+  const btn = document.getElementById('bid-analyze-btn');
+  btn.disabled = true;
+  btn.textContent = '分析中...';
+
+  try {
+    const formData = new FormData();
+    for (const f of _bidFiles) {
+      formData.append('files', f);
+    }
+
+    const data = await API.request('POST', '/api/bid/analyze', formData, true);
+    _bidSessionId = data.session_id;
+    _bidAnalysis = data;
+
+    displayBidAnalysis(data);
+    document.getElementById('bid-step-upload').style.display = 'none';
+    document.getElementById('bid-step-analysis').style.display = '';
+  } catch (e) {
+    showToast('分析失败: ' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始分析';
+  }
+}
+
+function displayBidAnalysis(data) {
+  const container = document.getElementById('bid-analysis-result');
+  if (!container) return;
+
+  const fields = [
+    { label: '项目名称', key: 'project_name', type: 'text' },
+    { label: '预算金额', key: 'budget', type: 'text' },
+    { label: '工期', key: 'duration', type: 'text' },
+    { label: '资质要求', key: 'qualification_requirements', type: 'list' },
+    { label: '评分标准', key: 'scoring_criteria', type: 'list' },
+    { label: '技术需求', key: 'technical_requirements', type: 'list' },
+    { label: '提交要求', key: 'submission_requirements', type: 'list' },
+  ];
+
+  let html = '';
+  for (const f of fields) {
+    const val = data[f.key];
+    if ((f.type === 'list' && val && val.length) || (f.type === 'text' && val)) {
+      html += `<div class="bid-analysis-field">
+        <div class="bid-analysis-label">${f.label}</div>
+        <div class="bid-analysis-value" data-key="${f.key}">`;
+      if (f.type === 'list') {
+        html += `<ul style="margin:0;padding-left:20px">`;
+        val.forEach(v => { html += `<li>${escapeHtml(v)}</li>`; });
+        html += `</ul>`;
+      } else {
+        html += escapeHtml(val);
+      }
+      html += `</div></div>`;
+    }
+  }
+
+  if (data.reference_summary) {
+    html += `<div class="bid-analysis-field">
+      <div class="bid-analysis-label">参考标书风格摘要</div>
+      <div class="bid-analysis-value" style="color:var(--text-muted);font-size:13px">${escapeHtml(data.reference_summary)}</div>
+    </div>`;
+  }
+
+  container.innerHTML = html || '<p style="color:var(--text-muted)">未能提取到结构化信息</p>';
+}
+
+async function confirmBidAnalysis() {
+  showToast('正在生成提纲...', 'info');
+  document.getElementById('bid-step-analysis').style.display = 'none';
+  document.getElementById('bid-step-outline').style.display = '';
+
+  try {
+    const data = await API.request('POST', '/api/bid/generate-outline', {
+      session_id: _bidSessionId,
+    });
+    _bidOutline = data.outline || [];
+    renderBidOutline();
+  } catch (e) {
+    showToast('生成提纲失败: ' + e.message, 'error');
+    document.getElementById('bid-step-analysis').style.display = '';
+    document.getElementById('bid-step-outline').style.display = 'none';
+  }
+}
+
+function renderBidOutline() {
+  const container = document.getElementById('bid-outline-items');
+  if (!container) return;
+  container.innerHTML = _bidOutline.map((item, i) => `
+    <div class="bid-outline-item">
+      <span class="bid-outline-num">${i + 1}</span>
+      <input class="bid-outline-input" value="${escapeHtml(item)}" onchange="updateBidOutlineItem(${i}, this.value)">
+      <button class="btn btn-ghost btn-xs" onclick="removeBidOutlineItem(${i})" style="color:var(--danger)">删除</button>
+    </div>
+  `).join('');
+}
+
+function updateBidOutlineItem(idx, val) {
+  _bidOutline[idx] = val;
+}
+
+function addBidOutlineItem() {
+  _bidOutline.push('新章节');
+  renderBidOutline();
+  // Scroll to the new item
+  const container = document.getElementById('bid-outline-items');
+  if (container) {
+    container.lastElementChild?.scrollIntoView({ behavior: 'smooth' });
+  }
+}
+
+function removeBidOutlineItem(idx) {
+  _bidOutline.splice(idx, 1);
+  renderBidOutline();
+}
+
+async function regenerateBidOutline() {
+  showToast('重新生成提纲...', 'info');
+  try {
+    const data = await API.request('POST', '/api/bid/generate-outline', {
+      session_id: _bidSessionId,
+    });
+    _bidOutline = data.outline || [];
+    renderBidOutline();
+  } catch (e) {
+    showToast('重新生成失败: ' + e.message, 'error');
+  }
+}
+
+async function startBidGeneration() {
+  if (_bidGenerating) return;
+  _bidGenerating = true;
+
+  document.getElementById('bid-step-outline').style.display = 'none';
+  document.getElementById('bid-step-generating').style.display = '';
+
+  const progressContainer = document.getElementById('bid-progress');
+  const editorWrap = document.getElementById('bid-editor-wrap');
+  const editor = document.getElementById('bid-editor');
+  if (!progressContainer || !editor) return;
+
+  editor.innerHTML = '';
+  editorWrap.style.display = 'none';
+
+  // Check if we have tree structure (nodes with .children)
+  const hasTreeStructure = _bidOutline.some(item => item.children && Array.isArray(item.children));
+
+  if (hasTreeStructure) {
+    await generateBidParallel(progressContainer, editor, editorWrap);
+  } else {
+    // Fall back to sequential (legacy flat outline)
+    await generateBidSequential(progressContainer, editor, editorWrap);
+  }
+}
+
+async function generateBidParallel(progressContainer, editor, editorWrap) {
+  progressContainer.innerHTML = `
+    <div class="bid-progress-bar">
+      <div class="bid-progress-fill" style="width:0%"></div>
+    </div>
+    <div class="bid-progress-label">正在并行生成各章节...</div>
+  `;
+
+  try {
+    const resp = await fetch('/api/bid/generate-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: _bidSessionId,
+        chapter_title: '',
+        chapter_index: 0,
+        total_chapters: 1,
+      }),
+    });
+
+    if (!resp.ok) {
+      showToast('生成失败', 'error');
+      _bidGenerating = false;
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    const contentByNodeId = {};
+    let completedNodes = 0;
+    let totalNodes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const text = decoder.decode(value, { stream: true });
+      const lines = text.split('\n');
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const parsed = JSON.parse(line.slice(6));
+            if (parsed.error) { showToast(parsed.error, 'error'); continue; }
+            if (parsed.progress !== undefined) {
+              totalNodes = parsed.total || totalNodes;
+              completedNodes = parsed.completed || completedNodes;
+              const pct = totalNodes > 0 ? ((completedNodes / totalNodes) * 100).toFixed(0) : '0';
+              progressContainer.innerHTML = `
+                <div class="bid-progress-bar">
+                  <div class="bid-progress-fill" style="width:${pct}%"></div>
+                </div>
+                <div class="bid-progress-label">已完成 ${completedNodes}/${totalNodes} 章 (${pct}%)</div>
+              `;
+              if (parsed.all_done) {
+                renderBidFromTree(contentByNodeId, editor, editorWrap);
+              }
+            }
+            if (parsed.chunk && parsed.node_id) {
+              if (!contentByNodeId[parsed.node_id]) contentByNodeId[parsed.node_id] = '';
+              contentByNodeId[parsed.node_id] += parsed.chunk;
+            }
+          } catch { /* ignore parse errors */ }
+        }
+      }
+    }
+  } catch (e) {
+    showToast('生成出错: ' + e.message, 'error');
+  }
+  _bidGenerating = false;
+}
+
+function renderBidFromTree(contentMap, editor, editorWrap) {
+  function renderNode(node, depth) {
+    const tag = depth === 0 ? 'h2' : depth === 1 ? 'h3' : 'h4';
+    const fontSize = depth === 0 ? '18px' : depth === 1 ? '15px' : '14px';
+    const margin = depth === 0 ? '24px 0 12px' : depth === 1 ? '16px 0 8px' : '12px 0 6px';
+    let html = `<${tag} style="font-size:${fontSize};font-weight:600;margin:${margin};padding-bottom:${depth === 0 ? '8px' : '0'};${depth === 0 ? 'border-bottom:2px solid var(--accent)' : ''}">${escapeHtml(node.title)}</${tag}>`;
+    const content = contentMap[node.id];
+    if (content) {
+      html += `<div style="line-height:1.8;margin-bottom:8px">${escapeHtml(content).replace(/\n/g, '<br>')}</div>`;
+    }
+    if (node.children && node.children.length > 0) {
+      node.children.forEach(c => { html += renderNode(c, depth + 1); });
+    }
+    return html;
+  }
+
+  let fullHtml = '';
+  _bidOutline.forEach(n => { fullHtml += renderNode(n, 0); });
+  editor.innerHTML = fullHtml;
+  editorWrap.style.display = '';
+  showToast('全部章节生成完成', 'success');
+}
+
+async function generateBidSequential(progressContainer, editor, editorWrap) {
+  const total = _bidOutline.length;
+  let accumulatedHtml = '';
+
+  for (let i = 0; i < total; i++) {
+    const chapterTitle = _bidOutline[i];
+
+    // Update progress
+    progressContainer.innerHTML = `
+      <div class="bid-progress-bar">
+        <div class="bid-progress-fill" style="width:${((i) / total * 100).toFixed(0)}%"></div>
+      </div>
+      <div class="bid-progress-label">正在生成第 ${i + 1}/${total} 章：${escapeHtml(chapterTitle)}</div>
+    `;
+
+    try {
+      const resp = await fetch('/api/bid/generate-chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: _bidSessionId,
+          chapter_title: chapterTitle,
+          chapter_index: i + 1,
+          total_chapters: total,
+        }),
+      });
+
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({ detail: resp.statusText }));
+        showToast(`第 ${i + 1} 章生成失败: ${errData.detail || '未知错误'}`, 'error');
+        continue;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let chapterContent = '';
+
+      // Build heading HTML for this chapter
+      const isMainChapter = !chapterTitle.includes('>');
+      const headingHtml = isMainChapter
+        ? `<h2 style="font-size:18px;font-weight:600;margin:24px 0 12px;padding-bottom:8px;border-bottom:2px solid var(--accent)">${escapeHtml(chapterTitle)}</h2>`
+        : `<h3 style="font-size:15px;font-weight:600;margin:16px 0 8px">${escapeHtml(chapterTitle)}</h3>`;
+
+      let contentHtml = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        const lines = text.split('\n');
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const jsonStr = line.slice(6);
+            if (jsonStr.trim() === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(jsonStr);
+              if (parsed.error) {
+                showToast(parsed.error, 'error');
+                continue;
+              }
+              if (parsed.chunk) {
+                contentHtml += escapeHtml(parsed.chunk);
+                chapterContent += parsed.chunk;
+              }
+            } catch { /* ignore parse errors */ }
+          }
+        }
+      }
+
+      // Re-render full editor content with all accumulated chapters
+      accumulatedHtml += headingHtml + contentHtml.replace(/\n/g, '<br>');
+      editor.innerHTML = accumulatedHtml;
+      progressContainer.innerHTML = `
+        <div class="bid-progress-bar">
+          <div class="bid-progress-fill" style="width:${((i + 1) / total * 100).toFixed(0)}%"></div>
+        </div>
+        <div class="bid-progress-label">已完成 ${i + 1}/${total} 章</div>
+      `;
+
+    } catch (e) {
+      showToast(`第 ${i + 1} 章生成出错: ${e.message}`, 'error');
+    }
+  }
+
+  // Done
+  progressContainer.innerHTML = `
+    <div class="bid-progress-bar">
+      <div class="bid-progress-fill" style="width:100%"></div>
+    </div>
+    <div class="bid-progress-label" style="color:var(--accent)">全部章节生成完成</div>
+  `;
+  editorWrap.style.display = '';
+  _bidGenerating = false;
+}
+
+async function exportBidWord() {
+  if (!_bidSessionId) {
+    showToast('没有可导出的标书', 'error');
+    return;
+  }
+  window.location.href = `/api/bid/${_bidSessionId}/download`;
+}
+
+async function exportBidMarkdown() {
+  if (!_bidSessionId) {
+    showToast('没有可导出的标书', 'error');
+    return;
+  }
+  try {
+    const data = await API.request('GET', `/api/bid/${_bidSessionId}/text`);
+    if (!data.text) {
+      showToast('标书内容为空', 'error');
+      return;
+    }
+    const blob = new Blob([data.text], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `标书_${_bidSessionId.slice(0, 8)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    showToast('导出失败: ' + e.message, 'error');
+  }
+}
+
+
+// ═══════════════════════════════════════════
+// ADMIN — COMPANY INFO
+// ═══════════════════════════════════════════
+
+let _companyCategory = 'basic_info';
+let _companyEditId = null;
+
+function initCompanyInfo() {
+  // Category switching
+  document.querySelectorAll('.company-cat-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.company-cat-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      _companyCategory = btn.dataset.cat;
+      _companyEditId = null;
+      resetCompanyForm();
+      loadCompanyItems();
+    });
+  });
+
+  // Save button
+  document.getElementById('company-save-btn').addEventListener('click', saveCompanyItem);
+  document.getElementById('company-cancel-btn').addEventListener('click', () => {
+    _companyEditId = null;
+    resetCompanyForm();
+  });
+
+  // Load first category
+  loadCompanyItems();
+  updateCompanyFormTitle();
+}
+
+function updateCompanyFormTitle() {
+  const labels = { basic_info: '单位概况', personnel: '人员信息', qualification: '资质证书', award: '获奖情况', other: '其他' };
+  const title = document.getElementById('company-form-title');
+  if (title) {
+    title.textContent = _companyEditId ? `编辑${labels[_companyCategory] || '条目'}` : `添加${labels[_companyCategory] || '条目'}`;
+  }
+  const cancelBtn = document.getElementById('company-cancel-btn');
+  if (cancelBtn) cancelBtn.style.display = _companyEditId ? '' : 'none';
+}
+
+function resetCompanyForm() {
+  document.getElementById('company-title-input').value = '';
+  document.getElementById('company-content-input').value = '';
+  document.getElementById('company-sort-input').value = '0';
+  updateCompanyFormTitle();
+}
+
+async function loadCompanyItems() {
+  const container = document.getElementById('company-items-list');
+  if (!container) return;
+  container.innerHTML = '<p style="color:var(--text-muted);font-size:14px">加载中...</p>';
+
+  try {
+    const data = await API.request('GET', `/api/bid/company-info?category=${_companyCategory}`);
+    const items = data.items || [];
+
+    if (items.length === 0) {
+      container.innerHTML = '<p style="color:var(--text-muted);font-size:14px;text-align:center;padding:32px">暂无数据，请在上方添加</p>';
+      return;
+    }
+
+    let html = '';
+    for (const item of items) {
+      // Parse content for display
+      let contentDisplay = item.content || '';
+      try {
+        const parsed = JSON.parse(contentDisplay);
+        contentDisplay = Object.entries(parsed).map(([k, v]) => `${k}: ${v}`).join('<br>');
+      } catch { /* plain text, use as-is */ }
+
+      const fileCount = (() => { try { return JSON.parse(item.file_paths || '[]').length; } catch { return 0; } })();
+
+      html += `<div class="company-item">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start">
+          <div>
+            <strong style="font-size:15px;color:var(--text-primary)">${escapeHtml(item.title)}</strong>
+            ${contentDisplay ? `<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">${contentDisplay}</div>` : ''}
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0">
+            ${fileCount > 0 ? `<span style="font-size:11px;color:var(--text-muted)">${fileCount} 个附件</span>` : ''}
+            <button class="btn btn-ghost btn-xs" onclick="editCompanyItem(${item.id})">编辑</button>
+            <button class="btn btn-danger btn-xs" onclick="deleteCompanyItem(${item.id})">删除</button>
+          </div>
+        </div>
+      </div>`;
+    }
+    container.innerHTML = html;
+  } catch (e) {
+    container.innerHTML = `<p style="color:var(--danger);font-size:14px">加载失败: ${escapeHtml(e.message)}</p>`;
+  }
+}
+
+async function saveCompanyItem() {
+  const title = document.getElementById('company-title-input').value.trim();
+  const content = document.getElementById('company-content-input').value.trim();
+  const sortOrder = parseInt(document.getElementById('company-sort-input').value) || 0;
+
+  if (!title) {
+    showToast('请输入名称/标题', 'error');
+    return;
+  }
+
+  try {
+    if (_companyEditId) {
+      await API.request('PUT', `/api/bid/company-info/${_companyEditId}`, {
+        category: _companyCategory,
+        title,
+        content: content || '',
+        sort_order: sortOrder,
+      });
+      showToast('已更新', 'success');
+    } else {
+      await API.request('POST', '/api/bid/company-info', {
+        category: _companyCategory,
+        title,
+        content: content || '',
+        file_paths: '[]',
+        sort_order: sortOrder,
+      });
+      showToast('已添加', 'success');
+    }
+    _companyEditId = null;
+    resetCompanyForm();
+    loadCompanyItems();
+  } catch (e) {
+    showToast('保存失败: ' + e.message, 'error');
+  }
+}
+
+async function editCompanyItem(id) {
+  try {
+    const data = await API.request('GET', `/api/bid/company-info`);
+    const item = data.items.find(i => i.id === id);
+    if (!item) { showToast('未找到条目', 'error'); return; }
+
+    _companyEditId = id;
+    document.getElementById('company-title-input').value = item.title || '';
+    document.getElementById('company-content-input').value = item.content || '';
+    document.getElementById('company-sort-input').value = item.sort_order || 0;
+    updateCompanyFormTitle();
+    document.getElementById('company-cancel-btn').style.display = '';
+
+    // Switch to the correct category tab
+    document.querySelectorAll('.company-cat-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.cat === item.category);
+    });
+    _companyCategory = item.category;
+    updateCompanyFormTitle();
+
+    // Scroll to form
+    document.querySelector('.upload-form').scrollIntoView({ behavior: 'smooth' });
+  } catch (e) {
+    showToast('加载失败: ' + e.message, 'error');
+  }
+}
+
+async function deleteCompanyItem(id) {
+  if (!confirm('确定删除此条目？')) return;
+  try {
+    await API.request('DELETE', `/api/bid/company-info/${id}`);
+    showToast('已删除', 'success');
+    loadCompanyItems();
+  } catch (e) {
+    showToast('删除失败: ' + e.message, 'error');
+  }
+}
+
+// Extend initAdminPage to include company info — handled inline in initAdminPage
