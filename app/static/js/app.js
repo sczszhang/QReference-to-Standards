@@ -3898,34 +3898,139 @@ async function confirmBidAnalysis() {
 }
 
 function renderBidOutline() {
-  const container = document.getElementById('bid-outline-items');
+  const container = document.getElementById('bid-outline-tree');
   if (!container) return;
-  container.innerHTML = _bidOutline.map((item, i) => `
-    <div class="bid-outline-item">
-      <span class="bid-outline-num">${i + 1}</span>
-      <input class="bid-outline-input" value="${escapeHtml(item)}" onchange="updateBidOutlineItem(${i}, this.value)">
-      <button class="btn btn-ghost btn-xs" onclick="removeBidOutlineItem(${i})" style="color:var(--danger)">删除</button>
-    </div>
-  `).join('');
+  container.innerHTML = renderBidTree(_bidOutline, 0);
+
+  // Attach toggle event listeners
+  container.querySelectorAll('.bid-tree-toggle').forEach(btn => {
+    btn.addEventListener('click', function() {
+      const children = this.closest('.bid-tree-node').querySelector('.bid-tree-children');
+      if (children) {
+        const isHidden = children.style.display === 'none';
+        children.style.display = isHidden ? '' : 'none';
+        this.textContent = isHidden ? '▼' : '▶';
+      }
+    });
+  });
 }
 
-function updateBidOutlineItem(idx, val) {
-  _bidOutline[idx] = val;
+function renderBidTree(nodes, level) {
+  if (!nodes || nodes.length === 0) return '';
+  let html = '';
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const hasChildren = node.children && node.children.length > 0;
+    html += `<div class="bid-tree-node level-${level}">`;
+    html += `<div class="bid-tree-header">`;
+    if (hasChildren) {
+      html += `<button class="bid-tree-toggle">▼</button>`;
+    } else {
+      html += `<span style="width:20px;flex-shrink:0"></span>`;
+    }
+    html += `<input class="bid-tree-title" value="${escapeHtml(node.title || '')}"
+              data-tree-path="${level}-${i}"
+              onchange="updateBidTreeNode(this, 'title', this.value)">`;
+    html += `</div>`;
+    if (node.description) {
+      html += `<div class="bid-tree-desc">${escapeHtml(node.description)}</div>`;
+    }
+    if (node.source_requirement_id) {
+      html += `<div class="bid-tree-req">对应要求: ${escapeHtml(node.source_requirement_id)}</div>`;
+    }
+    if (hasChildren) {
+      html += `<div class="bid-tree-children">${renderBidTree(node.children, level + 1)}</div>`;
+    }
+    html += `</div>`;
+  }
+  return html;
 }
 
-function addBidOutlineItem() {
-  _bidOutline.push('新章节');
-  renderBidOutline();
-  // Scroll to the new item
-  const container = document.getElementById('bid-outline-items');
-  if (container) {
-    container.lastElementChild?.scrollIntoView({ behavior: 'smooth' });
+function getNodeByPath(pathStr) {
+  // pathStr format: "level-index" e.g. "0-2", "1-0", "2-3"
+  const parts = pathStr.split('-');
+  let node = null;
+  let current = _bidOutline;
+  for (let i = 0; i < parts.length; i += 2) {
+    const idx = parseInt(parts[i + 1], 10);
+    if (i === 0) {
+      node = current[idx];
+    } else {
+      node = current[idx];
+    }
+    if (!node) return null;
+    if (i + 2 < parts.length) {
+      current = node.children || [];
+    }
+  }
+  return node;
+}
+
+function updateBidTreeNode(input, field, value) {
+  const path = input.getAttribute('data-tree-path');
+  const parts = path.split('-');
+  let current = _bidOutline;
+  let node = null;
+  for (let i = 0; i < parts.length; i += 2) {
+    const idx = parseInt(parts[i + 1], 10);
+    if (i + 2 >= parts.length) {
+      node = current[idx];
+    } else {
+      current = current[idx]?.children || [];
+    }
+  }
+  if (node) {
+    node[field] = value;
   }
 }
 
-function removeBidOutlineItem(idx) {
-  _bidOutline.splice(idx, 1);
+function addBidTreeChild(parentPath) {
+  // Find parent node, push a new child
+  const parts = parentPath.split('-');
+  let current = _bidOutline;
+  let parent = null;
+  for (let i = 0; i < parts.length; i += 2) {
+    const idx = parseInt(parts[i + 1], 10);
+    if (i + 2 >= parts.length) {
+      parent = current[idx];
+    } else {
+      current = current[idx]?.children || [];
+    }
+  }
+  if (parent && parent.children) {
+    parent.children.push({ id: '', title: '新条目', description: '', source_requirement_id: '', children: [] });
+    renderBidOutline();
+  }
+}
+
+function removeBidTreeNode(btn) {
+  const node = btn.closest('.bid-tree-node');
+  // Simple approach: find and remove from _bidOutline via title matching (less ideal)
+  // Better: use data attributes
+  const input = node.querySelector('.bid-tree-title');
+  const path = input.getAttribute('data-tree-path');
+  const parts = path.split('-');
+  let current = _bidOutline;
+  for (let i = 0; i < parts.length - 2; i += 2) {
+    const idx = parseInt(parts[i + 1], 10);
+    current = current[idx]?.children || [];
+  }
+  const idx = parseInt(parts[parts.length - 1], 10);
+  const parentArr = parts.length <= 2 ? _bidOutline : current;
+  parentArr.splice(idx, 1);
   renderBidOutline();
+}
+
+// Keep old function names as aliases for existing onclick handlers
+function addBidOutlineItem() {
+  // For legacy flat mode support
+  if (_bidOutline.length > 0 && typeof _bidOutline[0] === 'string') {
+    _bidOutline.push('新章节');
+    const container = document.getElementById('bid-outline-tree');
+    if (container) container.innerHTML = _bidOutline.map((item, i) =>
+      `<div>${escapeHtml(item)}</div>`
+    ).join('');
+  }
 }
 
 async function regenerateBidOutline() {

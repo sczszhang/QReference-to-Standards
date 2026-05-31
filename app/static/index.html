@@ -37,6 +37,7 @@
     <div class="tab-bar">
       <button class="tab-bar-btn active" data-tab="search" onclick="switchMainTab('search')">知识检索</button>
       <button class="tab-bar-btn" data-tab="writing" onclick="switchMainTab('writing')">写作工作台</button>
+      <button class="tab-bar-btn" data-tab="bid" onclick="switchMainTab('bid')">标书制作</button>
     </div>
 
     <!-- Search Section -->
@@ -123,6 +124,23 @@
           <div class="chat-title">写作工作台</div>
           <button class="btn btn-ghost btn-sm" onclick="startNewChat()">新对话</button>
         </div>
+        <div class="chat-settings">
+          <div class="chat-setting-item">
+            <label for="chat-word-count">字数</label>
+            <input type="number" id="chat-word-count" value="1500" min="100" max="10000" step="100">
+          </div>
+          <div class="chat-setting-item">
+            <label for="chat-style-preset">风格</label>
+            <select id="chat-style-preset">
+              <option value="">默认（公文通用）</option>
+              <option value="official">正式公文</option>
+              <option value="technical">技术报告</option>
+              <option value="notice">通知</option>
+              <option value="request">请示</option>
+              <option value="summary">工作总结</option>
+            </select>
+          </div>
+        </div>
         <div class="chat-messages" id="chat-messages">
           <!-- Messages will be inserted here -->
         </div>
@@ -146,6 +164,21 @@
           <span class="outline-card-hint">可直接编辑</span>
         </div>
         <div class="outline-card-body">
+          <div class="outline-word-count">
+            <label for="wb-word-count">目标字数</label>
+            <input type="number" id="wb-word-count" value="1500" min="100" max="10000" step="100">
+          </div>
+          <div class="outline-style-row">
+            <label for="wb-style-preset">写作风格</label>
+            <select id="wb-style-preset">
+              <option value="">默认（公文通用）</option>
+              <option value="official">正式公文</option>
+              <option value="technical">技术报告</option>
+              <option value="notice">通知</option>
+              <option value="request">请示</option>
+              <option value="summary">工作总结</option>
+            </select>
+          </div>
           <div id="outline-items"></div>
           <button class="btn btn-sm btn-ghost" onclick="addOutlineItem()">+ 添加条目</button>
         </div>
@@ -162,7 +195,9 @@
           <div class="draft-title" id="draft-title"></div>
           <div class="draft-actions">
             <button class="btn btn-ghost btn-sm" onclick="polishFullText()">AI 润色全文</button>
+            <button class="btn btn-ghost btn-sm" onclick="openHumanizePopup()">AI 去AI化</button>
             <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchWord()">导出 Word</button>
+            <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchMarkdown()">导出 Markdown</button>
           </div>
         </div>
         <div class="draft-editor-full">
@@ -199,11 +234,174 @@
         </div>
       </div>
 
+      <!-- Humanize Popup -->
+      <div class="popup-backdrop" id="humanize-popup-backdrop" style="display:none" onclick="closeHumanizePopup()"></div>
+      <div class="humanize-popup" id="humanize-popup" style="display:none">
+        <div class="humanize-popup-inner">
+          <div class="humanize-popup-header">
+            <strong>AI 去AI化</strong>
+            <span class="humanize-hint">降低AI检测分数，使文本更自然</span>
+            <button class="humanize-close-btn" onclick="closeHumanizePopup()">&times;</button>
+          </div>
+          <div class="humanize-popup-body">
+            <div class="humanize-input-section">
+              <label class="humanize-label">输入文本</label>
+              <textarea id="humanize-input" rows="6" placeholder="粘贴 AI 生成的文本..."></textarea>
+            </div>
+            <div class="humanize-mode-section">
+              <label class="humanize-label">优化模式</label>
+              <select id="humanize-mode" class="humanize-select">
+                <option value="hybrid">分析+改写混合模式（推荐）</option>
+                <option value="roleplay">角色化叙事重构</option>
+                <option value="analysis">AI特征分析与指导</option>
+                <option value="academic">学术论文人类化</option>
+                <option value="literary">文学散文深度优化</option>
+              </select>
+            </div>
+            <div class="humanize-action-row">
+              <button class="btn btn-primary" id="humanize-btn" onclick="doHumanize()">开始去AI化</button>
+            </div>
+            <div id="humanize-result-section" style="display:none">
+              <div class="humanize-compare">
+                <div class="humanize-col">
+                  <label class="humanize-label">原文</label>
+                  <div class="humanize-text-box" id="humanize-original"></div>
+                </div>
+                <div class="humanize-col">
+                  <label class="humanize-label">去AI化后</label>
+                  <div class="humanize-text-box" id="humanize-result"></div>
+                </div>
+              </div>
+              <div class="humanize-metrics" id="humanize-metrics" style="display:none">
+                <div class="humanize-metrics-title">文本指标对比</div>
+                <div class="humanize-metrics-grid">
+                  <div class="humanize-metric-item">
+                    <span class="humanize-metric-label">Burstiness（句长变化度）</span>
+                    <span class="humanize-metric-values">
+                      <span class="humanize-metric-before" id="hm-burstiness-before">0</span>
+                      <span class="humanize-metric-arrow">→</span>
+                      <span class="humanize-metric-after" id="hm-burstiness-after">0</span>
+                    </span>
+                    <span class="humanize-metric-desc">越高越好，自然文本句长有起伏</span>
+                  </div>
+                  <div class="humanize-metric-item">
+                    <span class="humanize-metric-label">词汇多样性</span>
+                    <span class="humanize-metric-values">
+                      <span class="humanize-metric-before" id="hm-vocab-before">0</span>
+                      <span class="humanize-metric-arrow">→</span>
+                      <span class="humanize-metric-after" id="hm-vocab-after">0</span>
+                    </span>
+                    <span class="humanize-metric-desc">越高越好，用词更丰富</span>
+                  </div>
+                  <div class="humanize-metric-item">
+                    <span class="humanize-metric-label">句子数</span>
+                    <span class="humanize-metric-values">
+                      <span id="hm-sentences-before">0</span>
+                      <span class="humanize-metric-arrow">→</span>
+                      <span id="hm-sentences-after">0</span>
+                    </span>
+                  </div>
+                  <div class="humanize-metric-item">
+                    <span class="humanize-metric-label">平均句长</span>
+                    <span class="humanize-metric-values">
+                      <span id="hm-avg-len-before">0</span>
+                      <span class="humanize-metric-arrow">→</span>
+                      <span id="hm-avg-len-after">0</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="humanize-action-row">
+                <button class="btn btn-ghost btn-sm" onclick="copyHumanizeResult()">复制结果</button>
+                <button class="btn btn-ghost btn-sm" onclick="applyHumanizeResult()">应用到编辑器</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Loading Overlay -->
       <div id="wb-loading-overlay" style="display:none">
         <div class="thinking-state">
           <div class="thinking-spinner"></div>
           <p id="wb-loading-text">AI 正在处理...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bid Section -->
+    <div class="tab-content-section" id="tab-bid" style="display:none">
+      <div class="bid-view">
+        <!-- Step 1: Upload -->
+        <div class="bid-step" id="bid-step-upload">
+          <div class="bid-step-header">
+            <span class="bid-step-number">1</span>
+            <span class="bid-step-title">上传招标文件</span>
+            <span class="bid-step-hint">支持 PDF、DOCX</span>
+          </div>
+          <div class="bid-upload-zone" id="bid-upload-zone">
+            <div class="bid-upload-icon">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <p>拖拽文件到此处，或点击选择</p>
+            <p class="bid-upload-sub">第一个文件为招标文件，可额外上传历史参考标书</p>
+          </div>
+          <input type="file" id="bid-file-input" accept=".pdf,.docx,.doc,.txt" multiple style="display:none">
+          <div class="bid-file-list" id="bid-file-list"></div>
+          <div style="margin-top:16px;text-align:right">
+            <button class="btn btn-primary" id="bid-analyze-btn" disabled onclick="startBidAnalysis()">开始分析</button>
+          </div>
+        </div>
+
+        <!-- Step 2: Analysis Result -->
+        <div class="bid-step" id="bid-step-analysis" style="display:none">
+          <div class="bid-step-header">
+            <span class="bid-step-number">2</span>
+            <span class="bid-step-title">解析结果</span>
+            <span class="bid-step-hint">可编辑修正</span>
+          </div>
+          <div class="bid-analysis-result" id="bid-analysis-result"></div>
+          <div style="margin-top:16px;text-align:right">
+            <button class="btn btn-primary" onclick="confirmBidAnalysis()">确认，生成提纲</button>
+          </div>
+        </div>
+
+        <!-- Step 3: Outline (tree) -->
+        <div class="bid-step" id="bid-step-outline" style="display:none">
+          <div class="bid-step-header">
+            <span class="bid-step-number">3</span>
+            <span class="bid-step-title">标书提纲</span>
+            <span class="bid-step-hint">三级目录结构，可编辑</span>
+          </div>
+          <div id="bid-outline-tree" class="bid-outline-tree">
+            <!-- Tree rendered by JS -->
+          </div>
+          <div style="margin-top:16px;text-align:right">
+            <button class="btn btn-ghost" onclick="regenerateBidOutline()">重新生成</button>
+            <button class="btn btn-primary" onclick="startBidGeneration()">确认提纲，开始生成</button>
+          </div>
+        </div>
+
+        <!-- Step 4: Generation Progress & Editor -->
+        <div class="bid-step" id="bid-step-generating" style="display:none">
+          <div class="bid-step-header">
+            <span class="bid-step-number">4</span>
+            <span class="bid-step-title">生成标书</span>
+          </div>
+          <div class="bid-progress" id="bid-progress"></div>
+          <div class="bid-editor-wrap" id="bid-editor-wrap" style="display:none">
+            <div class="draft-header" style="border:none;padding:0;margin-bottom:12px">
+              <div class="draft-actions" style="gap:8px">
+                <button class="btn btn-ghost btn-sm" onclick="exportBidWord()">导出 Word</button>
+                <button class="btn btn-ghost btn-sm" onclick="exportBidMarkdown()">导出 Markdown</button>
+              </div>
+            </div>
+            <div id="bid-editor" class="draft-editor" contenteditable="true"></div>
+          </div>
         </div>
       </div>
     </div>
