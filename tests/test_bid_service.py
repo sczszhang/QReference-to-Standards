@@ -125,3 +125,47 @@ class TestFlattenLeaves:
         leaves = _flatten_leaf_nodes(tree)
         assert leaves[0]["description"] == "测试"
         assert leaves[0]["source_requirement_id"] == "SC1"
+
+
+class TestOutlineValidation:
+    def test_valid_tree(self):
+        from app.services.bid_service import _validate_outline_tree
+        tree = [{"title": "A", "children": [{"title": "A1", "children": []}]}]
+        result = _validate_outline_tree(tree)
+        assert result["valid"] is True
+
+    def test_missing_title(self):
+        from app.services.bid_service import _validate_outline_tree
+        tree = [{"no_title": True, "children": []}]
+        result = _validate_outline_tree(tree)
+        assert result["valid"] is False
+        assert any("title" in e for e in result["errors"])
+
+    def test_invalid_not_list(self):
+        from app.services.bid_service import _validate_outline_tree
+        result = _validate_outline_tree("not a list")
+        assert result["valid"] is False
+
+    def test_max_nodes_exceeded(self):
+        from app.services.bid_service import _validate_outline_tree
+        tree = [{"title": str(i), "children": []} for i in range(101)]
+        result = _validate_outline_tree(tree, max_nodes=100)
+        assert result["valid"] is False
+
+    def test_repair_json_fences(self):
+        from app.services.bid_service import _repair_outline_json
+        raw = "```json\n{\"outline\": []}\n```"
+        result = _repair_outline_json(raw)
+        assert result == '{"outline": []}'
+
+    def test_repair_no_fences(self):
+        from app.services.bid_service import _repair_outline_json
+        raw = '{"outline": [{"title": "A", "children": []}]}'
+        result = _repair_outline_json(raw)
+        assert result == raw
+
+    def test_repair_leading_text(self):
+        from app.services.bid_service import _repair_outline_json
+        raw = "Here is the JSON:\n\n```\n{\"outline\": []}\n```"
+        result = _repair_outline_json(raw)
+        assert '{"outline": []}' in result

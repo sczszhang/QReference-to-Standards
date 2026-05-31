@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from typing import AsyncGenerator, List, Optional
 
 import httpx
@@ -206,13 +207,15 @@ def _fallback_analysis(text: str) -> dict:
 
 
 async def generate_outline(analysis: dict) -> dict:
-    """Generate bid outline as 3-level tree based on analysis and company info.
+    """Generate bid outline as 3-level tree with validation and self-repair.
 
     Message order optimized for Prompt Cache:
     1. system (stable role/format)
     2. user: tender analysis (stable large block)
     3. user: company info (stable large block)
     4. user: task instruction (diff — varies per call)
+
+    Uses max 3 attempts with validation feedback for self-correction.
     """
     if not DEEPSEEK_API_KEY:
         return {"outline": _fallback_outline_tree()}
@@ -222,45 +225,135 @@ async def generate_outline(analysis: dict) -> dict:
 
     analysis_json = json.dumps(analysis, ensure_ascii=False, indent=2)
 
-    messages = [
+    base_messages = [
         {"role": "system", "content": BID_OUTLINE_SYSTEM},
         {"role": "user", "content": f"【招标分析】\n{analysis_json}"},
         {"role": "user", "content": f"【企业信息】\n{company_text}"},
-        {"role": "user", "content": f"【任务】请根据上述信息生成三级标书提纲，每个节点需包含 title、description 和 source_requirement_id。返回 JSON 格式。"},
     ]
 
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.post(
-                f"{DEEPSEEK_BASE_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": DEEPSEEK_MODEL,
-                    "messages": messages,
-                    "temperature": 0.3,
-                    "response_format": {"type": "json_object"},
-                },
-            )
+    max_attempts = 3
+    last_error = ""
 
-            if response.status_code != 200:
-                return {"outline": _fallback_outline_tree()}
+    for attempt in range(max_attempts):
+        task_msg = "【任务】请根据上述信息生成三级标书提纲，每个节点需包含 title、description 和 source_requirement_id。返回 JSON 格式。"
+        if attempt > 0:
+            task_msg += f"\n\n【前次输出的问题】\n{last_error}\n请修正后重新输出，确保每个节点都有 title 字段且结构正确。"
 
-            data = response.json()
-            content = data["choices"][0]["message"]["content"] or ""
-            result = json.loads(content)
-            raw_outline = result.get("outline", [])
-            if not raw_outline:
-                return {"outline": _fallback_outline_tree()}
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.post(
+                    f"{DEEPSEEK_BASE_URL}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": DEEPSEEK_MODEL,
+                        "messages": base_messages + [{"role": "user", "content": task_msg}],
+                        "temperature": 0.3,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
 
-            outline = _renumber_outline_tree(raw_outline)
-            return {"outline": outline}
+                if response.status_code != 200:
+                    if attempt < max_attempts - 1:
+                        last_error = f"API returned {response.status_code}"
+                        continue
+                    return {"outline": _fallback_outline_tree()}
 
-    except (httpx.HTTPError, json.JSONDecodeError, KeyError) as e:
-        logger.exception("Outline generation failed: %s", e)
-        return {"outline": _fallback_outline_tree()}
+                data = response.json()
+                raw_content = data["choices"][0]["message"]["content"] or ""
+
+                # Repair and parse
+                repaired = _repair_outline_json(raw_content)
+                result = json.loads(repaired)
+                raw_outline = result.get("outline", [])
+
+                if not raw_outline:
+                    last_error = "empty outline"
+                    if attempt < max_attempts - 1:
+                        continue
+                    return {"outline": _fallback_outline_tree()}
+
+                # Validate
+                validation = _validate_outline_tree(raw_outline)
+                if validation["valid"]:
+                    outline = _renumber_outline_tree(raw_outline)
+                    return {"outline": outline}
+
+                last_error = "; ".join(validation["errors"][:3])
+                logger.warning("Outline validation failed (attempt %d/%d): %s",
+                               attempt + 1, max_attempts, last_error)
+
+        except (json.JSONDecodeError, KeyError) as e:
+            last_error = str(e)
+            logger.warning("Outline parse error (attempt %d/%d): %s",
+                           attempt + 1, max_attempts, last_error)
+            continue
+        except httpx.HTTPError as e:
+            logger.exception("Outline generation HTTP error (attempt %d/%d): %s",
+                             attempt + 1, max_attempts, e)
+            last_error = str(e)
+            continue
+
+    logger.warning("Outline generation failed after %d attempts: %s", max_attempts, last_error)
+    return {"outline": _fallback_outline_tree()}
+
+
+def _validate_outline_tree(nodes: list, max_nodes: int = 100) -> dict:
+    """Validate an outline tree structure. Returns {valid: bool, errors: [str]}."""
+    errors = []
+
+    if not isinstance(nodes, list):
+        return {"valid": False, "errors": ["outline must be a list"]}
+
+    if len(nodes) > max_nodes:
+        return {"valid": False, "errors": [f"too many nodes: {len(nodes)} > {max_nodes}"]}
+
+    def _check_node(node, depth=1, path=""):
+        errs = []
+        if not isinstance(node, dict):
+            errs.append(f"{path}: node must be a dict")
+            return errs
+        if not node.get("title"):
+            errs.append(f"{path}: missing title")
+        children = node.get("children", [])
+        if children and not isinstance(children, list):
+            errs.append(f"{path}: children must be a list")
+        elif children:
+            for i, child in enumerate(children):
+                child_path = f"{path}.{i+1}"
+                errs.extend(_check_node(child, depth + 1, child_path))
+        return errs
+
+    for i, node in enumerate(nodes):
+        path = str(i + 1)
+        errors.extend(_check_node(node, 1, path))
+
+    return {"valid": len(errors) == 0, "errors": errors}
+
+
+def _repair_outline_json(raw_content: str) -> str:
+    """Try to repair common JSON issues from LLM output."""
+    content = raw_content.strip()
+
+    # Remove markdown code fences
+    content = re.sub(r'^```(?:json)?\s*', '', content)
+    content = re.sub(r'\s*```$', '', content)
+
+    # Try to find JSON object/array boundaries
+    first_brace = content.find('{')
+    first_bracket = content.find('[')
+    if first_brace >= 0 and first_bracket >= 0:
+        start = min(first_brace, first_bracket)
+    elif first_brace >= 0:
+        start = first_brace
+    elif first_bracket >= 0:
+        start = first_bracket
+    else:
+        return raw_content
+
+    return content[start:]
 
 
 def _fallback_outline_tree() -> list:
