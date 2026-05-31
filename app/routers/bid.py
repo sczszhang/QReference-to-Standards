@@ -1,0 +1,493 @@
+import json
+import logging
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from sqlalchemy import text
+
+from app import config
+from app.database import get_connection, company_info
+from app.routers.dependencies import get_current_user
+from app.schemas.schemas import (
+    BidAnalysisResponse,
+    BidOutlineRequest,
+    BidOutlineResponse,
+    BidChapterRequest,
+    CompanyInfoCreate,
+    CompanyInfoUpdate,
+    CompanyInfoResponse,
+    CompanyInfoListResponse,
+)
+from app.services.bid_service import (
+    analyze_bid_document,
+    generate_outline,
+    generate_chapter_stream,
+    get_company_info,
+    strip_meta_commentary,
+)
+from app.services.bid_session_manager import BidSessionManager
+from app.services.pdf_text_extractor import extract_text
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/bid", tags=["bid"])
+session_manager = BidSessionManager()
+
+COMPANY_DOCS_DIR = config.DATA_DIR / "company_docs"
+COMPANY_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ── Bid Generation Endpoints ──
+
+
+@router.post("/analyze", response_model=BidAnalysisResponse)
+async def analyze_tender(
+    files: list[UploadFile] = File(...),
+    user: dict = Depends(get_current_user),
+):
+    """Upload tender document and optional reference bid docs for analysis.
+    First file is the tender, rest are historical reference bids."""
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少上传招标文件")
+
+    # ── Process tender (first file) ──
+    tender_file = files[0]
+    tender_path = config.UPLOAD_DIR / f"bid_{uuid.uuid4().hex}_{tender_file.filename}"
+    tender_path.parent.mkdir(parents=True, exist_ok=True)
+    content = await tender_file.read()
+    tender_path.write_bytes(content)
+
+    try:
+        tender_text = extract_text(tender_path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"招标文件解析失败: {e}")
+    finally:
+        tender_path.unlink(missing_ok=True)
+
+    # ── Process reference files (rest) ──
+    reference_texts = []
+    for ref_file in files[1:]:
+        ref_path = config.UPLOAD_DIR / f"ref_{uuid.uuid4().hex}_{ref_file.filename}"
+        ref_content = await ref_file.read()
+        ref_path.write_bytes(ref_content)
+        try:
+            ref_text = extract_text(ref_path)
+            reference_texts.append(ref_text)
+        except Exception as e:
+            logger.warning("Failed to extract reference doc %s: %s", ref_file.filename, e)
+        finally:
+            ref_path.unlink(missing_ok=True)
+
+    reference_text = "\n\n---\n\n".join(reference_texts) if reference_texts else ""
+
+    # LLM analysis
+    analysis = await analyze_bid_document(tender_text, reference_text)
+
+    # Create session
+    session = session_manager.create_session(
+        project_name=analysis.get("project_name", ""),
+        tender_text=tender_text,
+        reference_text=reference_text,
+        analysis=analysis,
+    )
+
+    return BidAnalysisResponse(
+        session_id=session["session_id"],
+        project_name=analysis.get("project_name", ""),
+        budget=analysis.get("budget", ""),
+        duration=analysis.get("duration", ""),
+        qualification_requirements=analysis.get("qualification_requirements", []),
+        scoring_criteria=[{"id": r["id"], "text": r["text"]} for r in analysis.get("scoring_criteria", [])],
+        technical_requirements=[{"id": r["id"], "text": r["text"]} for r in analysis.get("technical_requirements", [])],
+        submission_requirements=analysis.get("submission_requirements", []),
+        raw_text=tender_text[:2000],
+        reference_summary=analysis.get("reference_summary", ""),
+    )
+
+
+@router.post("/generate-outline", response_model=BidOutlineResponse)
+async def generate_bid_outline(
+    req: BidOutlineRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Generate bid outline based on analysis results."""
+    session = session_manager.get_session(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    analysis = session.get("analysis", {})
+    result = await generate_outline(analysis)
+
+    # Save outline to session
+    session_manager.update_session(req.session_id, {
+        "outline": result["outline"],
+        "status": "outline",
+    })
+
+    return BidOutlineResponse(outline=result["outline"])
+
+
+@router.post("/generate-chapter")
+async def generate_bid_chapter(
+    req: BidChapterRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Stream-generate a single bid chapter via SSE."""
+    session = session_manager.get_session(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    company_info_dict = get_company_info()
+    outline = session.get("outline", [])
+    analysis = session.get("analysis", {})
+    previous_chapters = session.get("chapters", [])
+    reference_text = session.get("reference_text", "")
+
+    async def event_generator():
+        full_content = ""
+        async for chunk in generate_chapter_stream(
+            chapter_title=req.chapter_title,
+            chapter_index=req.chapter_index,
+            total_chapters=req.total_chapters,
+            analysis=analysis,
+            company_info_dict=company_info_dict,
+            outline=outline,
+            previous_chapters=previous_chapters,
+            reference_text=reference_text,
+        ):
+            yield chunk
+            try:
+                data = json.loads(chunk[6:] if chunk.startswith("data: ") else chunk)
+                if "chunk" in data and data["chunk"]:
+                    full_content += data["chunk"]
+            except (json.JSONDecodeError, IndexError):
+                pass
+
+        # Clean up and save
+        cleaned = strip_meta_commentary(full_content)
+        session_manager.add_chapter(req.session_id, req.chapter_title, cleaned)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@router.get("/{session_id}/download")
+async def download_bid(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """Download the complete bid document as .docx."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    chapters = session.get("chapters", [])
+    if not chapters:
+        raise HTTPException(status_code=400, detail="尚无已生成的章节")
+
+    from docx import Document
+    from docx.shared import Pt, Cm, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    import io
+
+    doc = Document()
+
+    # Page setup (公文标准)
+    section = doc.sections[0]
+    section.top_margin = Cm(3.7)
+    section.bottom_margin = Cm(3.5)
+    section.left_margin = Cm(2.8)
+    section.right_margin = Cm(2.6)
+
+    style = doc.styles['Normal']
+    font = style.font
+    font.name = '仿宋'
+    font.size = Pt(16)
+    style.element.rPr.rFonts.set(qn('w:eastAsia'), '仿宋')
+    pf = style.paragraph_format
+    pf.line_spacing = Pt(28)
+
+    for ch in chapters:
+        # Title
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = p.add_run(ch["title"])
+        run.bold = True
+        run.font.size = Pt(18)
+        run.font.name = '黑体'
+        run.element.rPr.rFonts.set(qn('w:eastAsia'), '黑体')
+        p.paragraph_format.space_after = Pt(12)
+
+        # Content
+        content = ch.get("content", "")
+        # Strip any markdown remnants
+        content = re.sub(r'[#*`]', '', content)
+        for line in content.strip().split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+            p = doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            run = p.add_run(line)
+            run.font.size = Pt(16)
+            run.font.name = '仿宋'
+            run.element.rPr.rFonts.set(qn('w:eastAsia'), '仿宋')
+            p.paragraph_format.first_line_indent = Pt(32)
+            p.paragraph_format.line_spacing = Pt(28)
+
+    import io as python_io
+    buf = python_io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+
+    project_name = session.get("project_name", "标书")
+    filename = f"{project_name}.docx"
+
+    from fastapi.responses import Response
+    return Response(
+        content=buf.read(),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
+
+
+@router.get("/{session_id}/text")
+async def get_bid_text(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """Get the full bid document text for export."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    chapters = session.get("chapters", [])
+    texts = []
+    for ch in chapters:
+        texts.append(f"# {ch['title']}\n\n{ch['content']}")
+
+    return {"text": "\n\n".join(texts)}
+
+
+# ── Company Info CRUD Endpoints ──
+
+
+@router.get("/company-info", response_model=CompanyInfoListResponse)
+async def list_company_info(
+    category: str = None,
+    user: dict = Depends(get_current_user),
+):
+    """List company info, optionally filtered by category."""
+    conn = get_connection()
+    try:
+        if category:
+            rows = conn.execute(
+                company_info.select()
+                .where(company_info.c.category == category)
+                .order_by(company_info.c.sort_order)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                company_info.select().order_by(company_info.c.category, company_info.c.sort_order)
+            ).fetchall()
+    finally:
+        conn.close()
+
+    items = []
+    for row in rows:
+        items.append(CompanyInfoResponse(
+            id=row.id,
+            category=row.category,
+            title=row.title,
+            content=row.content or "",
+            file_paths=row.file_paths or "[]",
+            sort_order=row.sort_order or 0,
+            created_at=str(row.created_at) if row.created_at else "",
+            updated_at=str(row.updated_at) if row.updated_at else "",
+        ))
+
+    return CompanyInfoListResponse(items=items, total=len(items))
+
+
+@router.post("/company-info", response_model=CompanyInfoResponse)
+async def create_company_info(
+    req: CompanyInfoCreate,
+    user: dict = Depends(get_current_user),
+):
+    """Create a new company info entry."""
+    conn = get_connection()
+    try:
+        conn.execute(company_info.insert().values(
+            category=req.category,
+            title=req.title,
+            content=req.content,
+            file_paths=req.file_paths,
+            sort_order=req.sort_order,
+        ))
+        conn.commit()
+
+        # Fetch the newly created row
+        row = conn.execute(
+            company_info.select().order_by(company_info.c.id.desc()).limit(1)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=500, detail="创建后无法读取")
+        new_id = row.id
+        created_at = str(row.created_at) if row.created_at else ""
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to create company info")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+    return CompanyInfoResponse(
+        id=new_id,
+        category=req.category,
+        title=req.title,
+        content=req.content,
+        file_paths=req.file_paths,
+        sort_order=req.sort_order,
+        created_at=created_at,
+        updated_at=created_at,
+    )
+
+
+@router.put("/company-info/{item_id}", response_model=CompanyInfoResponse)
+async def update_company_info(
+    item_id: int,
+    req: CompanyInfoUpdate,
+    user: dict = Depends(get_current_user),
+):
+    """Update a company info entry."""
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="没有要更新的字段")
+
+    conn = get_connection()
+    try:
+        result = conn.execute(
+            company_info.update()
+            .where(company_info.c.id == item_id)
+            .values(**updates)
+        )
+        conn.commit()
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="条目不存在")
+
+        # Fetch updated row
+        row = conn.execute(
+            company_info.select().where(company_info.c.id == item_id)
+        ).fetchone()
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to update company info")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+    return CompanyInfoResponse(
+        id=row.id,
+        category=row.category,
+        title=row.title,
+        content=row.content or "",
+        file_paths=row.file_paths or "[]",
+        sort_order=row.sort_order or 0,
+        created_at=str(row.created_at) if row.created_at else "",
+        updated_at=str(row.updated_at) if row.updated_at else "",
+    )
+
+
+@router.delete("/company-info/{item_id}")
+async def delete_company_info(
+    item_id: int,
+    user: dict = Depends(get_current_user),
+):
+    """Delete a company info entry."""
+    conn = get_connection()
+    try:
+        # Get file paths before deleting
+        row = conn.execute(
+            company_info.select().where(company_info.c.id == item_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="条目不存在")
+
+        # Remove associated files
+        if row.file_paths:
+            for fp in json.loads(row.file_paths):
+                p = Path(fp)
+                if p.exists():
+                    p.unlink(missing_ok=True)
+
+        conn.execute(company_info.delete().where(company_info.c.id == item_id))
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to delete company info")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+    return {"detail": "已删除"}
+
+
+@router.post("/company-info/{item_id}/upload")
+async def upload_company_doc(
+    item_id: int,
+    file: UploadFile = File(...),
+    user: dict = Depends(get_current_user),
+):
+    """Upload a scanned document for a company info entry."""
+    # Save file
+    ext = Path(file.filename).suffix if file.filename else ".pdf"
+    filename = f"company_{item_id}_{uuid.uuid4().hex}{ext}"
+    dest = COMPANY_DOCS_DIR / filename
+    content = await file.read()
+    dest.write_bytes(content)
+
+    # Update file_paths in DB
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            company_info.select().where(company_info.c.id == item_id)
+        ).fetchone()
+        if not row:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=404, detail="条目不存在")
+
+        existing = json.loads(row.file_paths) if row.file_paths else []
+        existing.append(str(dest))
+        conn.execute(
+            company_info.update()
+            .where(company_info.c.id == item_id)
+            .values(file_paths=json.dumps(existing, ensure_ascii=False))
+        )
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        dest.unlink(missing_ok=True)
+        logger.exception("Failed to update file paths")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+    return {"detail": "上传成功", "file_path": str(dest)}

@@ -19,3 +19,27 @@ class TestBidOutlineNode:
     def test_requirement_item_defaults(self):
         item = RequirementItem(text="测试要求")
         assert item.id == ""
+
+
+class TestNormalizeRequirements:
+    def test_normalize_strings(self):
+        from app.services.bid_service import _normalize_requirements
+        items = ["要求A", "要求B"]
+        result = _normalize_requirements(items, "TR")
+        assert len(result) == 2
+        assert result[0]["id"] == "TR1"
+        assert result[0]["text"] == "要求A"
+        assert result[1]["id"] == "TR2"
+
+    def test_normalize_dicts(self):
+        from app.services.bid_service import _normalize_requirements
+        items = [{"id": "C1", "text": "要求C"}, {"text": "要求D"}]
+        result = _normalize_requirements(items, "SC")
+        assert result[0]["id"] == "C1"
+        assert result[0]["text"] == "要求C"
+        assert result[1]["id"] == "SC2"
+        assert result[1]["text"] == "要求D"
+
+    def test_normalize_empty(self):
+        from app.services.bid_service import _normalize_requirements
+        assert _normalize_requirements([], "SC") == []
