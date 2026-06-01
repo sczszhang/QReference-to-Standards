@@ -39,10 +39,11 @@ const API = {
   search(query, top_k = 10, doc_id = null) {
     return this.request('POST', '/api/search', { query, top_k, doc_id });
   },
-  async searchAnswerStream(query, topK, onChunk, onDone, onError) {
+  async searchAnswerStream(query, topK, onChunk, onDone, onError, signal) {
     try {
       const resp = await fetch(`/api/search/answer?query=${encodeURIComponent(query)}&top_k=${topK}`, {
-        credentials: 'include'
+        credentials: 'include',
+        signal,
       });
       if (!resp.ok) { onError?.(); return; }
       const reader = resp.body.getReader();
@@ -206,10 +207,17 @@ async function initSearchPage() {
   const searchBtn = document.getElementById('search-btn');
   const resultsContainer = document.getElementById('results');
   let lastResults = [];
+  let currentAbort = null;
 
   async function doSearch() {
     const query = searchInput.value.trim();
     if (!query) return;
+
+    // Cancel any previous SSE stream before starting a new one
+    if (currentAbort) {
+      currentAbort.abort();
+      currentAbort = null;
+    }
 
     searchBtn.disabled = true;
     searchBtn.textContent = '搜索中...';
@@ -233,6 +241,7 @@ async function initSearchPage() {
       if (data.total > 0) {
         let answerText = '';
         const answerEl = document.getElementById('ai-answer');
+        currentAbort = new AbortController();
 
         await API.searchAnswerStream(query, data.total || 10,
           (chunk) => {
@@ -245,7 +254,8 @@ async function initSearchPage() {
           () => {},
           () => {
             if (answerEl) answerEl.innerHTML = formatSummary(answerText) || '<p style="color:var(--text-muted)">AI 回答生成失败</p>';
-          }
+          },
+          currentAbort.signal
         );
       }
     } catch (e) {
@@ -1056,12 +1066,27 @@ async function initAdminPage() {
   const docTable = document.getElementById('doc-table-body');
   const uploadForm = document.getElementById('upload-form');
 
+  // Track QMD status transitions for toast notification
+  let _prevQmdStatusMap = {};
+
   async function loadDocuments() {
     docTable.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px">加载中...</td></tr>';
     try {
       const data = await API.getDocuments();
       window._allDocuments = data.documents || [];
       renderDocumentRows(data.documents);
+
+      // Detect QMD status transitions and show toast
+      for (const doc of data.documents) {
+        const prev = _prevQmdStatusMap[doc.id];
+        const cur = doc.qmd_status;
+        if (prev && prev === 'indexing' && cur === 'done') {
+          showToast(`「${doc.title}」QMD 索引完成`, 'success', 4000);
+        } else if (prev && prev === 'indexing' && cur === 'failed') {
+          showToast(`「${doc.title}」QMD 索引失败`, 'error', 6000);
+        }
+        _prevQmdStatusMap[doc.id] = cur;
+      }
     } catch (e) {
       docTable.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--danger);padding:32px">加载失败</td></tr>';
     }
@@ -1125,7 +1150,17 @@ async function initAdminPage() {
       if (doc.md_status === 'done') {
         const clauses = doc.clause_count || 0;
         const chunks = doc.chunk_count || 0;
-        return `<span class="status-badge status-done">已结构化 ${clauses} 条 · 已chunk ${chunks} 个</span>`;
+        let qmdHtml = '';
+        if (!doc.qmd_status) {
+          qmdHtml = `<span class="status-badge status-pending" style="margin-left:4px">QMD待索引</span>`;
+        } else if (doc.qmd_status === 'indexing') {
+          qmdHtml = `<span class="status-badge status-processing" style="margin-left:4px">QMD索引中...</span>`;
+        } else if (doc.qmd_status === 'done') {
+          qmdHtml = `<span class="status-badge status-done" style="margin-left:4px">QMD已索引</span>`;
+        } else if (doc.qmd_status === 'failed') {
+          qmdHtml = `<span class="status-badge status-failed" style="margin-left:4px">QMD索引失败</span>`;
+        }
+        return `<span class="status-badge status-done">已结构化 ${clauses} 条 · 已chunk ${chunks} 个</span>${qmdHtml}`;
       }
       if (doc.md_status === 'reviewed') {
         return `<span class="status-badge status-done">已审核 · ${doc.page_count} 页</span>`;
@@ -1136,14 +1171,15 @@ async function initAdminPage() {
   }
 
   const statusTimer = setInterval(async () => {
+    // 只要是 pending/processing 状态就持续刷新（包括刚上传的文档）
     const rows = docTable.querySelectorAll('tr');
-    let hasProcessing = false;
+    let hasActive = false;
     for (const row of rows) {
-      if (row.textContent.includes('处理中') || row.textContent.includes('结构化中')) {
-        hasProcessing = true; break;
+      if (row.querySelector('.status-pending, .status-processing')) {
+        hasActive = true; break;
       }
     }
-    if (hasProcessing) loadDocuments();
+    if (hasActive) loadDocuments();
   }, 3000);
 
   window.deleteDoc = async (id) => {
@@ -1182,6 +1218,100 @@ async function initAdminPage() {
       btn.textContent = '提取图形';
     }
   };
+
+  // ── 范文写作技巧分析按钮 ──
+  let _fanwenPollTimer = null;
+  let _fanwenPollCount = 0;
+  const FANWEN_POLL_MAX = 200; // 最多轮询 200 次 × 3s ≈ 10 分钟
+
+  function showFanwenResult(result, mode) {
+    const overlay = document.getElementById('fanwen-result-overlay');
+    const body = document.getElementById('fanwen-result-body');
+    const title = document.getElementById('fanwen-result-title');
+    if (!overlay || !body) return;
+    title.textContent = mode + '分析结果';
+    body.textContent = result || '（已完成，无详细结果）';
+    overlay.style.display = 'flex';
+  }
+  window.closeFanwenResult = function() {
+    const overlay = document.getElementById('fanwen-result-overlay');
+    if (overlay) overlay.style.display = 'none';
+  };
+
+  function stopFanwenPolling(btn, btnText, errorMsg) {
+    clearInterval(_fanwenPollTimer);
+    _fanwenPollTimer = null;
+    _fanwenPollCount = 0;
+    btn.disabled = false;
+    btn.textContent = btnText;
+    if (errorMsg) showToast(errorMsg, 'error');
+  }
+
+  async function pollFanwenStatus(btn, btnText) {
+    _fanwenPollCount++;
+    if (_fanwenPollCount > FANWEN_POLL_MAX) {
+      stopFanwenPolling(btn, btnText, '分析超时，请检查后台是否正常运行');
+      return;
+    }
+    try {
+      const status = await API.get('/api/documents/analyze-fanwen-style/status');
+      if (!status.running) {
+        clearInterval(_fanwenPollTimer);
+        _fanwenPollTimer = null;
+        _fanwenPollCount = 0;
+        btn.disabled = false;
+        btn.textContent = btnText;
+        if (status.error) {
+          showToast('分析失败：' + status.error, 'error');
+        } else {
+          showFanwenResult(status.result, status.mode);
+        }
+      }
+    } catch (e) {
+      // 轮询出错时继续等待，但记录次数
+      if (_fanwenPollCount % 10 === 0) {
+        showToast('正在等待分析结果...(' + (_fanwenPollCount * 3) + 's)', 'success');
+      }
+    }
+  }
+
+  document.getElementById('btn-fanwen-incremental')?.addEventListener('click', async () => {
+    if (_fanwenPollTimer) { showToast('已有分析任务进行中', 'error'); return; }
+    const btn = document.getElementById('btn-fanwen-incremental');
+    btn.disabled = true;
+    btn.textContent = '分析中...';
+    try {
+      const res = await API.post('/api/documents/analyze-fanwen-style?force=false');
+      showToast(res.message, 'success');
+      _fanwenPollCount = 0;
+      _fanwenPollTimer = setInterval(() => pollFanwenStatus(btn, '范文分析：增量'), 3000);
+      // 立即执行一次快速检查，避免分析已完成但还在等第一次轮询
+      setTimeout(() => pollFanwenStatus(btn, '范文分析：增量'), 500);
+    } catch (e) {
+      showToast('启动失败：' + e.message, 'error');
+      btn.disabled = false;
+      btn.textContent = '范文分析：增量';
+    }
+  });
+
+  document.getElementById('btn-fanwen-full')?.addEventListener('click', async () => {
+    if (_fanwenPollTimer) { showToast('已有分析任务进行中', 'error'); return; }
+    if (!confirm('确定要全量重跑所有范文的写作技巧分析吗？\n这将覆盖已有的分析结果，且耗时较长。')) return;
+    const btn = document.getElementById('btn-fanwen-full');
+    btn.disabled = true;
+    btn.textContent = '分析中...';
+    try {
+      const res = await API.post('/api/documents/analyze-fanwen-style?force=true');
+      showToast(res.message, 'success');
+      _fanwenPollCount = 0;
+      _fanwenPollTimer = setInterval(() => pollFanwenStatus(btn, '范文分析：全量'), 3000);
+      setTimeout(() => pollFanwenStatus(btn, '范文分析：全量'), 500);
+    } catch (e) {
+      showToast('启动失败：' + e.message, 'error');
+      btn.disabled = false;
+      btn.textContent = '范文分析：全量';
+    }
+  });
 
   // 上传表单类型切换：动态调整标签文案和 accept 属性
   const docTypeSelect = document.getElementById('upload-doc-type');
@@ -2760,257 +2890,6 @@ function switchMainTab(tab) {
 }
 
 // ═══════════════════════════════════════════
-// WRITING ASSISTANT
-// ═══════════════════════════════════════════
-
-let waCurrentTab = 'paste';
-let waSelectedFile = null;
-let waCurrentResult = null;
-
-function switchWaTab(tab) {
-  waCurrentTab = tab;
-  document.querySelectorAll('.wa-tab').forEach(t => {
-    t.classList.toggle('active', t.dataset.tab === tab);
-  });
-  document.querySelectorAll('.wa-tab-content').forEach(c => {
-    c.classList.toggle('active', c.id === 'wa-tab-' + tab);
-  });
-}
-
-function handleWaFileSelect(event) {
-  const file = event.target.files[0];
-  if (!file) return;
-  waSelectedFile = file;
-  const filenameEl = document.getElementById('wa-upload-filename');
-  if (filenameEl) {
-    filenameEl.textContent = file.name;
-  }
-}
-
-// Drag and drop for upload area
-(function initWaDragDrop() {
-  const uploadArea = document.getElementById('wa-upload-area');
-  const fileInput = document.getElementById('wa-file-input');
-  if (!uploadArea || !fileInput) return;
-
-  uploadArea.addEventListener('click', () => fileInput.click());
-
-  uploadArea.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    uploadArea.classList.add('dragover');
-  });
-
-  uploadArea.addEventListener('dragleave', () => {
-    uploadArea.classList.remove('dragover');
-  });
-
-  uploadArea.addEventListener('drop', (e) => {
-    e.preventDefault();
-    uploadArea.classList.remove('dragover');
-    const files = e.dataTransfer.files;
-    if (files.length > 0) {
-      fileInput.files = files;
-      waSelectedFile = files[0];
-      const filenameEl = document.getElementById('wa-upload-filename');
-      if (filenameEl) {
-        filenameEl.textContent = files[0].name;
-      }
-    }
-  });
-})();
-
-async function submitWritingAssistant() {
-  const docType = document.getElementById('wa-doc-type').value;
-  const checkFormat = document.getElementById('wa-opt-format').checked;
-  const checkLanguage = document.getElementById('wa-opt-language').checked;
-  const checkError = document.getElementById('wa-opt-error').checked;
-  const btn = document.getElementById('wa-submit-btn');
-
-  let body;
-
-  const optionsJson = JSON.stringify({
-    check_format: checkFormat,
-    check_language: checkLanguage,
-    check_errors: checkError
-  });
-
-  if (waCurrentTab === 'paste') {
-    const text = document.getElementById('wa-paste-text').value.trim();
-    if (!text) {
-      showToast('请输入公文文本', 'error');
-      return;
-    }
-    body = new FormData();
-    body.append('doc_type', docType);
-    body.append('input_method', 'paste');
-    body.append('input_text', text);
-    body.append('options', optionsJson);
-  } else {
-    if (!waSelectedFile) {
-      showToast('请选择要上传的文件', 'error');
-      return;
-    }
-    body = new FormData();
-    body.append('doc_type', docType);
-    body.append('input_method', 'upload');
-    body.append('file', waSelectedFile);
-    body.append('options', optionsJson);
-  }
-
-  // Show loading, hide input
-  document.getElementById('wa-step-input').style.display = 'none';
-  document.getElementById('wa-step-loading').style.display = 'block';
-  document.getElementById('wa-step-result').style.display = 'none';
-
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '处理中...';
-  }
-
-  try {
-    const resp = await fetch('/api/writing/assist', {
-      method: 'POST',
-      credentials: 'include',
-      body: body
-    });
-    if (resp.status === 401) {
-      localStorage.removeItem('user');
-      window.location.href = '/static/login.html';
-      return;
-    }
-    const data = await resp.json();
-    if (!resp.ok) {
-      const detail = data.detail || `HTTP ${resp.status}`;
-      const msg = typeof detail === 'string' ? detail
-        : Array.isArray(detail) ? detail.map(e => e.msg).join('; ')
-        : '请求失败';
-      throw new Error(msg);
-    }
-    waCurrentResult = data;
-    renderWaResult(data);
-  } catch (e) {
-    showToast('提交失败: ' + e.message, 'error');
-    resetWritingAssistant();
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '开始修改';
-    }
-  }
-}
-
-function renderWaResult(data) {
-  document.getElementById('wa-step-loading').style.display = 'none';
-  document.getElementById('wa-step-result').style.display = 'block';
-
-  // Summary (only for upload route)
-  const summaryEl = document.getElementById('wa-result-summary');
-  if (data.input_method === 'upload' && data.changes && data.changes.length > 0) {
-    const counts = { error: 0, warning: 0, suggestion: 0 };
-    for (const c of data.changes) {
-      if (counts[c.severity] !== undefined) counts[c.severity]++;
-    }
-    summaryEl.innerHTML = `
-      <div class="wa-summary-card">
-        <div class="wa-summary-count error">${counts.error}</div>
-        <div class="wa-summary-label">错误</div>
-      </div>
-      <div class="wa-summary-card">
-        <div class="wa-summary-count warning">${counts.warning}</div>
-        <div class="wa-summary-label">警告</div>
-      </div>
-      <div class="wa-summary-card">
-        <div class="wa-summary-count suggestion">${counts.suggestion}</div>
-        <div class="wa-summary-label">建议</div>
-      </div>
-    `;
-  } else {
-    summaryEl.innerHTML = '';
-  }
-
-  // Revised text
-  const revisedEl = document.getElementById('wa-revised-text');
-  revisedEl.textContent = data.revised_text || '';
-
-  // Changes list
-  const changesEl = document.getElementById('wa-changes-list');
-  if (data.changes && data.changes.length > 0) {
-    let html = '';
-    for (let i = 0; i < data.changes.length; i++) {
-      const c = data.changes[i];
-      html += `
-        <div class="wa-change-item">
-          <div class="wa-change-header">
-            <span class="wa-change-num">${i + 1}</span>
-            <span class="wa-change-badge ${escapeHtml(c.severity)}">${severityLabel(c.severity)}</span>
-            <span class="wa-change-type">${typeLabel(c.type)}</span>
-          </div>
-          <div class="wa-change-original">${escapeHtml(c.original || '')}</div>
-          <div class="wa-change-revised">${escapeHtml(c.revised || '')}</div>
-          <div class="wa-change-reason">${escapeHtml(c.reason || '')}</div>
-          ${c.source ? `<div class="wa-change-source">来源: ${escapeHtml(c.source)}</div>` : ''}
-        </div>
-      `;
-    }
-    changesEl.innerHTML = html;
-  } else {
-    changesEl.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:40px 20px">未发现需要修改的内容</p>';
-  }
-
-  // Download button
-  const downloadBtn = document.getElementById('wa-download-btn');
-  if (downloadBtn) {
-    if (data.word_download_url) {
-      downloadBtn.style.display = 'inline-flex';
-      downloadBtn.onclick = () => {
-        window.location.href = data.word_download_url;
-      };
-    } else if (data.session_id) {
-      downloadBtn.style.display = 'inline-flex';
-      downloadBtn.onclick = () => {
-        window.location.href = `/api/writing/${data.session_id}/download`;
-      };
-    } else {
-      downloadBtn.style.display = 'none';
-    }
-  }
-}
-
-function resetWritingAssistant() {
-  waCurrentResult = null;
-  waSelectedFile = null;
-  document.getElementById('wa-paste-text').value = '';
-  document.getElementById('wa-upload-filename').textContent = '';
-  document.getElementById('wa-file-input').value = '';
-  document.getElementById('wa-step-input').style.display = 'block';
-  document.getElementById('wa-step-loading').style.display = 'none';
-  document.getElementById('wa-step-result').style.display = 'none';
-  document.getElementById('wa-result-summary').innerHTML = '';
-  document.getElementById('wa-revised-text').textContent = '';
-  document.getElementById('wa-changes-list').innerHTML = '';
-}
-
-function copyWaResult() {
-  const text = document.getElementById('wa-revised-text').textContent;
-  if (!text) return;
-  navigator.clipboard.writeText(text).then(() => {
-    showToast('已复制到剪贴板', 'success');
-  }).catch(() => {
-    showToast('复制失败', 'error');
-  });
-}
-
-function severityLabel(sev) {
-  const map = { error: '错误', warning: '警告', suggestion: '建议' };
-  return map[sev] || sev;
-}
-
-function typeLabel(type) {
-  const map = { format: '格式', language: '用语', error: '错误', structure: '结构' };
-  return map[type] || type;
-}
-
-// ═══════════════════════════════════════════
 // WRITING WORKBENCH — Guided Chat
 // ═══════════════════════════════════════════
 
@@ -3052,7 +2931,7 @@ function initChat() {
   if (draftView) draftView.style.display = 'none';
 
   // Show welcome message
-  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。\n\n我会逐步问你几个问题（文种、主题、用途等），然后帮你生成提纲和完整文稿。\n\n上方已设置默认字数为1500字，你也可以按需调整风格和字数。');
+  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。\n\n我会逐步问你几个问题（文种、主题、用途等），然后帮你生成提纲和完整文稿。\n\n上方已设置默认字数为500字，你也可以按需调整风格和字数。');
 
   // Set initial textarea height now that it's visible
   autoResizeChatInput();
@@ -3213,7 +3092,7 @@ async function confirmOutline() {
 
   // Read word count and style preset
   const wcInput = document.getElementById('wb-word-count');
-  const wordCount = wcInput ? parseInt(wcInput.value) || 1500 : 1500;
+  const wordCount = wcInput ? parseInt(wcInput.value) || 500 : 500;
   const spSelect = document.getElementById('wb-style-preset');
   const stylePreset = spSelect ? spSelect.value : '';
 
@@ -3228,6 +3107,7 @@ async function confirmOutline() {
   if (chatView) chatView.style.display = 'none';
   const draftView = document.getElementById('draft-view');
   if (draftView) draftView.style.display = 'flex';
+  _initPolishFloatBtn();
 
   const titleEl = document.getElementById('draft-title');
   if (titleEl) titleEl.textContent = '正在生成...';
@@ -3235,6 +3115,7 @@ async function confirmOutline() {
   wbCurrentState = 'draft';
   wbCurrentOutline = outline;
 
+  let reader = null;
   try {
     // Try streaming first
     const resp = await fetch('/api/writing/generate-draft-stream', {
@@ -3248,7 +3129,7 @@ async function confirmOutline() {
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-    const reader = resp.body.getReader();
+    reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let fullText = '';
@@ -3269,7 +3150,7 @@ async function confirmOutline() {
             if (data.chunk) {
               fullText += data.chunk;
               if (editor) {
-                editor.innerHTML = fullText;
+                editor.innerHTML = escapeHtml(fullText).replace(/\n/g, '<br>');
               }
             }
           } catch (e) { /* skip */ }
@@ -3282,11 +3163,10 @@ async function confirmOutline() {
       wbHasDraft = true;
       showToast('文稿已生成', 'success');
     } else {
-      // Fallback to non-streaming
       await confirmOutlineFallback(outline, wordCount, stylePreset);
     }
   } catch (e) {
-    // Fallback to non-streaming
+    if (reader) { try { reader.cancel(); } catch (_) { /* ignore */ } }
     await confirmOutlineFallback(outline, wordCount, stylePreset);
   }
 }
@@ -3332,6 +3212,7 @@ function backToChat() {
   if (chatView) chatView.style.display = 'flex';
   // Reset state so next outline flows properly
   wbCurrentState = 'chatting';
+  _cleanupPolishFloatBtn();
   // Show resume-editing button if draft exists
   updateDraftResumeButton();
 }
@@ -3361,6 +3242,7 @@ function resumeDraft() {
   if (draftView) draftView.style.display = 'flex';
   if (chatView) chatView.style.display = 'none';
   wbCurrentState = 'draft';
+  _initPolishFloatBtn();
 }
 
 function startNewChat() {
@@ -3380,37 +3262,54 @@ function getSelectedText() {
 
 // Show polish button on text selection
 let _polishFloatBtn = null;
+let _selectionChangeHandler = null;
 
-document.addEventListener('selectionchange', function() {
-  const selected = getSelectedText();
-  const editor = document.getElementById('draft-editor');
+function _initPolishFloatBtn() {
+  _cleanupPolishFloatBtn();
+  let _handler = function() {
+    const selected = getSelectedText();
+    const editor = document.getElementById('draft-editor');
 
-  if (selected && selected.length > 5 && editor && editor.contains(document.activeElement)) {
-    if (!_polishFloatBtn) {
-      _polishFloatBtn = document.createElement('button');
-      _polishFloatBtn.className = 'btn btn-primary btn-sm';
-      _polishFloatBtn.textContent = 'AI 润色';
-      _polishFloatBtn.style.cssText = 'position:fixed;z-index:200;padding:4px 12px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,0.15);';
-      _polishFloatBtn.onclick = function() {
-        const text = getSelectedText();
-        if (text) polishSelection(text);
+    if (selected && selected.length > 5 && editor && editor.contains(document.activeElement)) {
+      if (!_polishFloatBtn) {
+        _polishFloatBtn = document.createElement('button');
+        _polishFloatBtn.className = 'btn btn-primary btn-sm';
+        _polishFloatBtn.textContent = 'AI 润色';
+        _polishFloatBtn.style.cssText = 'position:fixed;z-index:200;padding:4px 12px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,0.15);';
+        _polishFloatBtn.onclick = function() {
+          const text = getSelectedText();
+          if (text) polishSelection(text);
+          hidePolishFloatBtn();
+        };
+        document.body.appendChild(_polishFloatBtn);
+      }
+      try {
+        const range = window.getSelection().getRangeAt(0);
+        const rect = range.getBoundingClientRect();
+        _polishFloatBtn.style.left = rect.left + 'px';
+        _polishFloatBtn.style.top = (rect.top - 36) + 'px';
+        _polishFloatBtn.style.display = 'block';
+      } catch (e) {
         hidePolishFloatBtn();
-      };
-      document.body.appendChild(_polishFloatBtn);
-    }
-    try {
-      const range = window.getSelection().getRangeAt(0);
-      const rect = range.getBoundingClientRect();
-      _polishFloatBtn.style.left = rect.left + 'px';
-      _polishFloatBtn.style.top = (rect.top - 36) + 'px';
-      _polishFloatBtn.style.display = 'block';
-    } catch (e) {
+      }
+    } else {
       hidePolishFloatBtn();
     }
-  } else {
-    hidePolishFloatBtn();
+  };
+  document.addEventListener('selectionchange', _handler);
+  _selectionChangeHandler = _handler;
+}
+
+function _cleanupPolishFloatBtn() {
+  if (_selectionChangeHandler) {
+    document.removeEventListener('selectionchange', _selectionChangeHandler);
+    _selectionChangeHandler = null;
   }
-});
+  if (_polishFloatBtn) {
+    _polishFloatBtn.remove();
+    _polishFloatBtn = null;
+  }
+}
 
 function hidePolishFloatBtn() {
   if (_polishFloatBtn) _polishFloatBtn.style.display = 'none';
@@ -3435,6 +3334,10 @@ async function polishSelection(text) {
 }
 
 async function polishFullText() {
+  if (!wbCurrentSessionId) {
+    showToast('无活动会话，请先生成文稿', 'error');
+    return;
+  }
   const editor = document.getElementById('draft-editor');
   const text = editor ? (editor.innerText || '') : '';
   if (!text.trim()) {
@@ -3461,7 +3364,10 @@ async function polishFullText() {
 function showPolishPopup(resp) {
   const popup = document.getElementById('polish-popup');
   const diffEl = document.getElementById('polish-diff');
-  if (!popup || !diffEl) return;
+  if (!popup || !diffEl) {
+    showToast('润色结果弹窗元素未找到', 'error');
+    return;
+  }
 
   let html = '';
   if (resp.changes && resp.changes.length > 0) {
@@ -3478,12 +3384,16 @@ function showPolishPopup(resp) {
   }
 
   diffEl.innerHTML = html;
-  popup.style.display = 'flex';
+  popup.classList.remove('polish-popup-hidden');
+  popup.classList.add('polish-popup-visible');
 }
 
 function closePolishPopup() {
   const popup = document.getElementById('polish-popup');
-  if (popup) popup.style.display = 'none';
+  if (popup) {
+    popup.classList.remove('polish-popup-visible');
+    popup.classList.add('polish-popup-hidden');
+  }
 }
 
 function acceptPolish() {
@@ -3516,200 +3426,6 @@ function exportWorkbenchWord() {
   window.location.href = `/api/writing/${wbCurrentSessionId}/download`;
 }
 
-// ── Humanize (去AI化) ──
-
-let _humanizedText = '';
-
-function openHumanizePopup() {
-  const popup = document.getElementById('humanize-popup');
-  const backdrop = document.getElementById('humanize-popup-backdrop');
-  const resultSection = document.getElementById('humanize-result-section');
-  if (popup) popup.style.display = 'flex';
-  if (backdrop) backdrop.style.display = 'block';
-  if (resultSection) resultSection.style.display = 'none';
-  // Pre-fill with editor content if available
-  const editor = document.getElementById('draft-editor');
-  const input = document.getElementById('humanize-input');
-  if (editor && input && !input.value.trim()) {
-    input.value = editor.innerText || '';
-  }
-  // Escape to close
-  document.addEventListener('keydown', _humanizeEscHandler = (e) => {
-    if (e.key === 'Escape') closeHumanizePopup();
-  });
-}
-
-function closeHumanizePopup() {
-  const popup = document.getElementById('humanize-popup');
-  const backdrop = document.getElementById('humanize-popup-backdrop');
-  if (popup) popup.style.display = 'none';
-  if (backdrop) backdrop.style.display = 'none';
-  if (_humanizeEscHandler) {
-    document.removeEventListener('keydown', _humanizeEscHandler);
-    _humanizeEscHandler = null;
-  }
-}
-
-async function fetchMetrics(text) {
-  try {
-    const data = await API.request('POST', '/api/writing/metrics', { text });
-    return data;
-  } catch { return null; }
-}
-
-function displayMetrics(metricsBefore, metricsAfter) {
-  const el = document.getElementById('humanize-metrics');
-  if (!el || !metricsBefore || !metricsAfter) return;
-  el.style.display = 'block';
-  const fields = {
-    'hm-burstiness': ['burstiness', v => v.toFixed(4)],
-    'hm-vocab': ['vocabulary_diversity', v => v.toFixed(1)],
-    'hm-sentences': ['sentence_count', v => v],
-    'hm-avg-len': ['avg_sentence_length', v => v.toFixed(1)],
-  };
-  for (const [id, [key, fmt]] of Object.entries(fields)) {
-    const beforeEl = document.getElementById(`${id}-before`);
-    const afterEl = document.getElementById(`${id}-after`);
-    if (beforeEl && afterEl) {
-      beforeEl.textContent = fmt(metricsBefore[key] ?? 0);
-      afterEl.textContent = fmt(metricsAfter[key] ?? 0);
-      const bv = metricsBefore[key] ?? 0;
-      const av = metricsAfter[key] ?? 0;
-      if (av > bv) {
-        afterEl.style.color = 'var(--accent, #d35400)';
-      } else if (av < bv) {
-        afterEl.style.color = '#e74c3c';
-      } else {
-        afterEl.style.color = '';
-      }
-    }
-  }
-}
-
-async function doHumanize() {
-  const input = document.getElementById('humanize-input');
-  const mode = document.getElementById('humanize-mode');
-  const btn = document.getElementById('humanize-btn');
-  if (!input || !input.value.trim()) {
-    showToast('请输入文本', 'error');
-    return;
-  }
-
-  btn.disabled = true;
-  btn.textContent = '处理中...';
-
-  const resultSection = document.getElementById('humanize-result-section');
-  const metricsEl = document.getElementById('humanize-metrics');
-  const resultEl = document.getElementById('humanize-result');
-  const originalEl = document.getElementById('humanize-original');
-
-  if (originalEl) originalEl.textContent = input.value;
-  if (resultEl) resultEl.textContent = '';
-  if (resultSection) resultSection.style.display = 'block';
-  if (metricsEl) metricsEl.style.display = 'none';
-
-  // Fetch baseline metrics
-  const metricsBefore = await fetchMetrics(input.value);
-
-  try {
-    // First try streaming
-    const resp = await fetch('/api/writing/humanize-stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ text: input.value, mode: mode.value }),
-    });
-
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) {
-              showToast(data.error, 'error');
-              return await doHumanizeFallback(input.value, mode.value);
-            }
-            if (data.done) break;
-            if (data.chunk) {
-              fullText += data.chunk;
-              if (resultEl) resultEl.textContent = fullText;
-            }
-          } catch (e) { /* skip */ }
-        }
-      }
-    }
-
-    if (fullText) {
-      _humanizedText = fullText;
-      const metricsAfter = await fetchMetrics(fullText);
-      displayMetrics(metricsBefore, metricsAfter);
-      showToast('处理完成', 'success');
-    } else {
-      await doHumanizeFallback(input.value, mode.value);
-    }
-  } catch (e) {
-    await doHumanizeFallback(input.value, mode.value);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '开始去AI化';
-  }
-}
-
-async function doHumanizeFallback(text, mode) {
-  const resultEl = document.getElementById('humanize-result');
-  try {
-    const data = await API.request('POST', '/api/writing/humanize', { text, mode });
-    if (data.error) {
-      showToast(data.error, 'error');
-      return;
-    }
-    if (resultEl) resultEl.textContent = data.humanized_text;
-    _humanizedText = data.humanized_text;
-    if (data.metrics_before && data.metrics_after) {
-      displayMetrics(data.metrics_before, data.metrics_after);
-    }
-    showToast('处理完成', 'success');
-  } catch (e) {
-    showToast('处理失败: ' + e.message, 'error');
-  }
-}
-
-function copyHumanizeResult() {
-  if (!_humanizedText) {
-    showToast('没有可复制的内容', 'error');
-    return;
-  }
-  navigator.clipboard.writeText(_humanizedText).then(() => {
-    showToast('已复制到剪贴板', 'success');
-  }).catch(() => {
-    showToast('复制失败', 'error');
-  });
-}
-
-function applyHumanizeResult() {
-  if (!_humanizedText) {
-    showToast('没有可应用的内容', 'error');
-    return;
-  }
-  const editor = document.getElementById('draft-editor');
-  if (editor) {
-    editor.innerHTML = escapeHtml(_humanizedText).replace(/\n/g, '<br>');
-  }
-  closeHumanizePopup();
-  showToast('已应用到编辑器', 'success');
-}
 
 
 // ═══════════════════════════════════════════
@@ -4310,8 +4026,12 @@ async function exportBidMarkdown() {
 
 let _companyCategory = 'basic_info';
 let _companyEditId = null;
+let _currentCompanyId = null;
+let _companies = [];
 
-function initCompanyInfo() {
+async function initCompanyInfo() {
+  await loadCompanies();
+
   // Category switching
   document.querySelectorAll('.company-cat-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -4329,6 +4049,17 @@ function initCompanyInfo() {
   document.getElementById('company-cancel-btn').addEventListener('click', () => {
     _companyEditId = null;
     resetCompanyForm();
+  });
+
+  // Company selector change
+  document.getElementById('company-selector')?.addEventListener('change', function() {
+    _currentCompanyId = parseInt(this.value) || null;
+    localStorage.setItem('_selectedCompanyId', _currentCompanyId);
+    _companyEditId = null;
+    resetCompanyForm();
+    loadCompanyItems();
+    document.getElementById('edit-company-btn').style.display = _currentCompanyId ? '' : 'none';
+    document.getElementById('delete-company-btn').style.display = _currentCompanyId ? '' : 'none';
   });
 
   // Load first category
@@ -4359,7 +4090,7 @@ async function loadCompanyItems() {
   container.innerHTML = '<p style="color:var(--text-muted);font-size:14px">加载中...</p>';
 
   try {
-    const data = await API.request('GET', `/api/bid/company-info?category=${_companyCategory}`);
+    const data = await API.request('GET', `/api/bid/company-info?category=${_companyCategory}${_currentCompanyId ? '&company_id=' + _currentCompanyId : ''}`);
     const items = data.items || [];
 
     if (items.length === 0) {
@@ -4419,6 +4150,7 @@ async function saveCompanyItem() {
       showToast('已更新', 'success');
     } else {
       await API.request('POST', '/api/bid/company-info', {
+        company_id: _currentCompanyId,
         category: _companyCategory,
         title,
         content: content || '',
@@ -4467,6 +4199,71 @@ async function deleteCompanyItem(id) {
   try {
     await API.request('DELETE', `/api/bid/company-info/${id}`);
     showToast('已删除', 'success');
+    loadCompanyItems();
+  } catch (e) {
+    showToast('删除失败: ' + e.message, 'error');
+  }
+}
+
+async function loadCompanies() {
+  try {
+    const data = await API.request('GET', '/api/bid/companies');
+    _companies = data.items || [];
+    const selector = document.getElementById('company-selector');
+    if (!selector) return;
+    selector.innerHTML = '<option value="">-- 选择公司 --</option>' +
+      _companies.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+
+    const saved = localStorage.getItem('_selectedCompanyId');
+    if (saved && _companies.some(c => c.id == saved)) {
+      selector.value = saved;
+    } else if (_companies.length > 0) {
+      selector.value = _companies[0].id;
+    }
+    _currentCompanyId = parseInt(selector.value) || null;
+    localStorage.setItem('_selectedCompanyId', _currentCompanyId);
+
+    document.getElementById('edit-company-btn').style.display = _currentCompanyId ? '' : 'none';
+    document.getElementById('delete-company-btn').style.display = _currentCompanyId ? '' : 'none';
+  } catch (e) {
+    console.error('Failed to load companies:', e);
+    showToast('加载公司列表失败', 'error');
+  }
+}
+
+function showAddCompanyDialog() {
+  const name = prompt('请输入公司名称：');
+  if (!name || !name.trim()) return;
+  API.request('POST', '/api/bid/companies', { name: name.trim() }).then(() => {
+    showToast('公司已添加', 'success');
+    loadCompanies();
+  }).catch(e => showToast('添加失败: ' + e.message, 'error'));
+}
+
+function showEditCompanyDialog() {
+  if (!_currentCompanyId) return;
+  const company = _companies.find(c => c.id === _currentCompanyId);
+  if (!company) return;
+  const name = prompt('编辑公司名称：', company.name);
+  if (!name || !name.trim()) return;
+  API.request('PUT', `/api/bid/companies/${_currentCompanyId}`, { name: name.trim() }).then(() => {
+    showToast('公司已更新', 'success');
+    loadCompanies();
+  }).catch(e => showToast('更新失败: ' + e.message, 'error'));
+}
+
+async function deleteCurrentCompany() {
+  if (!_currentCompanyId) return;
+  const company = _companies.find(c => c.id === _currentCompanyId);
+  if (!confirm(`确定删除公司"${company ? company.name : ''}"及其全部企业信息？`)) return;
+  try {
+    await API.request('DELETE', `/api/bid/companies/${_currentCompanyId}`);
+    showToast('公司已删除', 'success');
+    _currentCompanyId = null;
+    localStorage.removeItem('_selectedCompanyId');
+    loadCompanies();
+    _companyEditId = null;
+    resetCompanyForm();
     loadCompanyItems();
   } catch (e) {
     showToast('删除失败: ' + e.message, 'error');
