@@ -130,6 +130,18 @@ const API = {
   },
   post(path, body) {
     return this.request('POST', path, body);
+  },
+  async upload(url, formData) {
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      body: formData,
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+      throw new Error(err.detail || '上传失败');
+    }
+    return resp.json();
   }
 };
 
@@ -3809,14 +3821,13 @@ async function generateBidParallel(progressContainer, editor, editorWrap) {
   `;
 
   try {
+    const companyId = parseInt(localStorage.getItem('_selectedCompanyId')) || null;
     const resp = await fetch('/api/bid/generate-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         session_id: _bidSessionId,
-        chapter_title: '',
-        chapter_index: 0,
-        total_chapters: 1,
+        company_id: companyId,
       }),
     });
 
@@ -3909,6 +3920,7 @@ async function generateBidSequential(progressContainer, editor, editorWrap) {
     `;
 
     try {
+      const companyId = parseInt(localStorage.getItem('_selectedCompanyId')) || null;
       const resp = await fetch('/api/bid/generate-chapter', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3917,6 +3929,7 @@ async function generateBidSequential(progressContainer, editor, editorWrap) {
           chapter_title: chapterTitle,
           chapter_index: i + 1,
           total_chapters: total,
+          company_id: companyId,
         }),
       });
 
@@ -4026,8 +4039,84 @@ async function exportBidMarkdown() {
 
 let _companyCategory = 'basic_info';
 let _companyEditId = null;
+let _companyEditData = null;
 let _currentCompanyId = null;
 let _companies = [];
+
+const COMPANY_CATEGORY_CONFIG = {
+  basic_info: {
+    label: '单位概况',
+    fields: [
+      { key: 'title', label: '公司名称', type: 'text' },
+    ],
+    fileFields: [],
+  },
+  personnel: {
+    label: '人员信息',
+    fields: [
+      { key: 'title', label: '姓名', type: 'text' },
+    ],
+    fileFields: [
+      { key: 'id_card_front', label: '身份证正面', accept: 'image/*,.pdf' },
+      { key: 'id_card_back', label: '身份证反面', accept: 'image/*,.pdf' },
+      { key: 'title_cert', label: '职称证书', accept: 'image/*,.pdf' },
+      { key: 'practice_cert', label: '执业资格证书', accept: 'image/*,.pdf' },
+      { key: 'degree_cert', label: '学历学位证书', accept: 'image/*,.pdf' },
+    ],
+  },
+  qualification: {
+    label: '资质证书',
+    fields: [
+      { key: 'title', label: '证书名称', type: 'text', placeholder: '如：工程测量甲级资质证书' },
+      { key: 'grade', label: '资质等级', type: 'text', placeholder: '如：甲级、乙级' },
+      { key: 'description', label: '资质内容', type: 'textarea', placeholder: '如：工程测量甲级资质' },
+    ],
+    fileFields: [
+      { key: 'cert_file', label: '资质证书扫描件', accept: 'image/*,.pdf' },
+    ],
+  },
+  award: {
+    label: '获奖情况',
+    fields: [
+      { key: 'title', label: '获奖名称', type: 'text', placeholder: '如：XX市测绘项目优秀工程奖' },
+      { key: 'project', label: '项目名称', type: 'text' },
+      { key: 'award_name', label: '奖项名称', type: 'text' },
+      { key: 'issuer', label: '颁发单位', type: 'text' },
+    ],
+    fileFields: [
+      { key: 'cert_file', label: '获奖证书扫描件', accept: 'image/*,.pdf' },
+    ],
+  },
+  performance: {
+    label: '过往业绩',
+    fields: [
+      { key: 'title', label: '业绩名称', type: 'text', placeholder: '如：XX市地形图测绘项目' },
+      { key: 'contract_name', label: '合同名称', type: 'text' },
+      {
+        key: 'contract_type', label: '合同类型', type: 'select',
+        options: [
+          { value: '承揽', label: '承揽合同' },
+          { value: '委托', label: '委托合同' },
+        ],
+      },
+      { key: 'amount', label: '合同金额', type: 'text', placeholder: '如：500000' },
+      { key: 'sign_date', label: '签订时间', type: 'text', placeholder: '如：2025-03-15' },
+      { key: 'client_name', label: '甲方名称', type: 'text', dependsOn: { field: 'contract_type', value: '承揽' } },
+      { key: 'delegate_name', label: '乙方名称', type: 'text', dependsOn: { field: 'contract_type', value: '委托' } },
+    ],
+    fileFields: [
+      { key: 'contract_file', label: '合同扫描件', accept: 'image/*,.pdf' },
+    ],
+  },
+  other: {
+    label: '其他',
+    fields: [
+      { key: 'title', label: '标题', type: 'text' },
+      { key: 'content', label: '内容', type: 'textarea' },
+    ],
+    fileFields: [],
+  },
+};
 
 async function initCompanyInfo() {
   await loadCompanies();
@@ -4068,7 +4157,7 @@ async function initCompanyInfo() {
 }
 
 function updateCompanyFormTitle() {
-  const labels = { basic_info: '单位概况', personnel: '人员信息', qualification: '资质证书', award: '获奖情况', other: '其他' };
+  const labels = { basic_info: '单位概况', personnel: '人员信息', qualification: '资质证书', award: '获奖情况', performance: '过往业绩', other: '其他' };
   const title = document.getElementById('company-form-title');
   if (title) {
     title.textContent = _companyEditId ? `编辑${labels[_companyCategory] || '条目'}` : `添加${labels[_companyCategory] || '条目'}`;
@@ -4077,9 +4166,153 @@ function updateCompanyFormTitle() {
   if (cancelBtn) cancelBtn.style.display = _companyEditId ? '' : 'none';
 }
 
+function renderCompanyForm(category, editData = null) {
+  const config = COMPANY_CATEGORY_CONFIG[category];
+  if (!config) return;
+
+  const fieldsContainer = document.getElementById('company-form-fields');
+  const fileContainer = document.getElementById('company-file-fields');
+  if (!fieldsContainer || !fileContainer) return;
+
+  // Parse edit data content
+  let editContent = {};
+  let editFilePaths = {};
+  if (editData) {
+    try { editContent = JSON.parse(editData.content || '{}'); } catch (e) { editContent = {}; }
+    try { editFilePaths = JSON.parse(editData.file_paths || '{}'); } catch (e) { editFilePaths = {}; }
+  }
+
+  // Render text/select fields
+  let html = '';
+  for (const field of config.fields) {
+    let value;
+    if (field.key === 'title') {
+      value = editData ? (editData.title || '') : '';
+    } else {
+      value = editContent[field.key] || '';
+    }
+
+    if (field.type === 'select') {
+      const opts = field.options.map(o =>
+        `<option value="${o.value}" ${value === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`
+      ).join('');
+      html += `<div class="form-group" id="field-group-${field.key}">
+        <label>${escapeHtml(field.label)}</label>
+        <select id="field-${field.key}" class="company-dynamic-field" style="width:100%;padding:6px 10px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);border-radius:4px;font-size:13px">${opts}</select>
+      </div>`;
+    } else {
+      const placeholder = field.placeholder || '';
+      if (field.type === 'textarea') {
+        html += `<div class="form-group" id="field-group-${field.key}">
+          <label>${escapeHtml(field.label)}</label>
+          <textarea id="field-${field.key}" class="company-dynamic-field" rows="3" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical" placeholder="${escapeHtml(placeholder)}">${escapeHtml(value)}</textarea>
+        </div>`;
+      } else {
+        html += `<div class="form-group" id="field-group-${field.key}">
+          <label>${escapeHtml(field.label)}</label>
+          <input type="text" id="field-${field.key}" class="company-dynamic-field" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px;outline:none;border-radius:4px">
+        </div>`;
+      }
+    }
+  }
+  fieldsContainer.innerHTML = html;
+
+  // Render file upload fields
+  let fileHtml = '';
+  for (const ff of config.fileFields) {
+    const uploaded = editFilePaths[ff.key];
+    const fileStatus = uploaded
+      ? `<span id="file-status-${ff.key}" style="font-size:12px;color:var(--success)">✓ 已上传</span>`
+      : `<span id="file-status-${ff.key}" style="font-size:12px;color:var(--text-muted)">未上传</span>`;
+    fileHtml += `<div class="form-group" style="margin-bottom:8px">
+      <label style="display:block;font-size:13px;margin-bottom:4px">${escapeHtml(ff.label)}</label>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <input type="file" id="file-${ff.key}" accept="${ff.accept}" style="font-size:12px" ${editData ? `data-edit-id="${editData.id}"` : ''}>
+        ${fileStatus}
+        ${uploaded ? `<button class="btn btn-xs btn-ghost" onclick="previewCompanyFile(${editData.id}, '${ff.key}')">预览</button>
+        <button class="btn btn-xs btn-danger" onclick="deleteCompanyFile(${editData.id}, '${ff.key}')">删除</button>` : ''}
+      </div>
+    </div>`;
+  }
+  fileContainer.innerHTML = fileHtml;
+
+  // Attach file upload change handlers
+  for (const ff of config.fileFields) {
+    const input = document.getElementById(`file-${ff.key}`);
+    if (input) {
+      input.addEventListener('change', async function() {
+        if (!this.files || !this.files[0]) return;
+        const editId = this.dataset.editId;
+        if (!editId) {
+          showToast('请先保存条目，再上传文件', 'info');
+          this.value = '';
+          return;
+        }
+        const formData = new FormData();
+        formData.append('file', this.files[0]);
+        try {
+          await API.upload(`/api/bid/company-info/${editId}/upload/${ff.key}`, formData);
+          showToast(`${ff.label}上传成功`, 'success');
+          const statusEl = document.getElementById(`file-status-${ff.key}`);
+          if (statusEl) {
+            statusEl.textContent = '✓ 已上传';
+            statusEl.style.color = 'var(--success)';
+          }
+          loadCompanyItems();
+        } catch (e) {
+          showToast('上传失败: ' + e.message, 'error');
+        }
+      });
+    }
+  }
+
+  // Handle dependent fields visibility (e.g. contract type -> client/delegate name)
+  if (category === 'performance') {
+    const typeSelect = document.getElementById('field-contract_type');
+    if (typeSelect) {
+      const toggleFields = () => {
+        const val = typeSelect.value;
+        const clientGroup = document.getElementById('field-group-client_name');
+        const delegateGroup = document.getElementById('field-group-delegate_name');
+        if (clientGroup) clientGroup.style.display = val === '承揽' ? '' : 'none';
+        if (delegateGroup) delegateGroup.style.display = val === '委托' ? '' : 'none';
+      };
+      typeSelect.addEventListener('change', toggleFields);
+      toggleFields();
+    }
+  }
+}
+
+function previewCompanyFile(entryId, fieldKey) {
+  window.open(`/api/bid/company-info/${entryId}/files/${fieldKey}`, '_blank');
+}
+
+async function deleteCompanyFile(entryId, fieldKey) {
+  if (!confirm('确定删除此文件？')) return;
+  try {
+    await API.request('DELETE', `/api/bid/company-info/${entryId}/files/${fieldKey}`);
+    showToast('已删除', 'success');
+    loadCompanyItems();
+    if (_companyEditId === entryId) {
+      const activeBtn = document.querySelector('.company-cat-btn.active');
+      if (activeBtn) {
+        const data = await API.request('GET', `/api/bid/company-info?category=${_companyCategory}${_currentCompanyId ? '&company_id=' + _currentCompanyId : ''}`);
+        const item = data.items.find(i => i.id === entryId);
+        if (item) renderCompanyForm(activeBtn.dataset.cat, item);
+      }
+    }
+  } catch (e) {
+    showToast('删除失败: ' + e.message, 'error');
+  }
+}
+
 function resetCompanyForm() {
-  document.getElementById('company-title-input').value = '';
-  document.getElementById('company-content-input').value = '';
+  _companyEditId = null;
+  _companyEditData = null;
+  const activeBtn = document.querySelector('.company-cat-btn.active');
+  if (activeBtn) {
+    renderCompanyForm(activeBtn.dataset.cat);
+  }
   document.getElementById('company-sort-input').value = '0';
   updateCompanyFormTitle();
 }
@@ -4098,25 +4331,38 @@ async function loadCompanyItems() {
       return;
     }
 
+    const config = COMPANY_CATEGORY_CONFIG[_companyCategory];
     let html = '';
     for (const item of items) {
-      // Parse content for display
-      let contentDisplay = item.content || '';
-      try {
-        const parsed = JSON.parse(contentDisplay);
-        contentDisplay = Object.entries(parsed).map(([k, v]) => `${k}: ${v}`).join('<br>');
-      } catch { /* plain text, use as-is */ }
+      const content = (() => { try { return JSON.parse(item.content || '{}'); } catch { return {}; } })();
+      const filePaths = (() => { try { return JSON.parse(item.file_paths || '{}'); } catch { return {}; } })();
 
-      const fileCount = (() => { try { return JSON.parse(item.file_paths || '[]').length; } catch { return 0; } })();
+      let summaryParts = [];
+      if (config) {
+        for (const field of config.fields) {
+          if (field.key === 'title') continue;
+          const val = content[field.key];
+          if (val) summaryParts.push(`${field.label}: ${val}`);
+        }
+      }
+      const summary = summaryParts.join(' | ');
+
+      let fileStatusHtml = '';
+      if (config) {
+        fileStatusHtml = config.fileFields.map(ff => {
+          const uploaded = !!filePaths[ff.key];
+          return `<span style="font-size:11px;margin-right:8px;color:${uploaded ? 'var(--success)' : 'var(--text-muted)'}">${uploaded ? '✓' : '○'} ${escapeHtml(ff.label)}</span>`;
+        }).join('');
+      }
 
       html += `<div class="company-item">
         <div style="display:flex;justify-content:space-between;align-items:flex-start">
           <div>
             <strong style="font-size:15px;color:var(--text-primary)">${escapeHtml(item.title)}</strong>
-            ${contentDisplay ? `<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">${contentDisplay}</div>` : ''}
+            ${summary ? `<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">${escapeHtml(summary)}</div>` : ''}
+            ${fileStatusHtml ? `<div style="font-size:12px;margin-top:4px">${fileStatusHtml}</div>` : ''}
           </div>
           <div style="display:flex;gap:8px;flex-shrink:0">
-            ${fileCount > 0 ? `<span style="font-size:11px;color:var(--text-muted)">${fileCount} 个附件</span>` : ''}
             <button class="btn btn-ghost btn-xs" onclick="editCompanyItem(${item.id})">编辑</button>
             <button class="btn btn-danger btn-xs" onclick="deleteCompanyItem(${item.id})">删除</button>
           </div>
@@ -4130,38 +4376,65 @@ async function loadCompanyItems() {
 }
 
 async function saveCompanyItem() {
-  const title = document.getElementById('company-title-input').value.trim();
-  const content = document.getElementById('company-content-input').value.trim();
-  const sortOrder = parseInt(document.getElementById('company-sort-input').value) || 0;
+  const config = COMPANY_CATEGORY_CONFIG[_companyCategory];
+  if (!config) return;
+
+  const titleField = document.getElementById('field-title');
+  const title = titleField ? titleField.value.trim() : '';
 
   if (!title) {
     showToast('请输入名称/标题', 'error');
     return;
   }
 
+  const content = {};
+  for (const field of config.fields) {
+    if (field.key === 'title') continue;
+    const el = document.getElementById(`field-${field.key}`);
+    if (el) content[field.key] = el.value.trim();
+  }
+
+  if (_companyCategory === 'performance') {
+    if (content.contract_type === '承揽') delete content.delegate_name;
+    else if (content.contract_type === '委托') delete content.client_name;
+  }
+
+  const sortOrder = parseInt(document.getElementById('company-sort-input').value) || 0;
+
   try {
     if (_companyEditId) {
       await API.request('PUT', `/api/bid/company-info/${_companyEditId}`, {
         category: _companyCategory,
         title,
-        content: content || '',
+        content: JSON.stringify(content),
         sort_order: sortOrder,
       });
       showToast('已更新', 'success');
     } else {
-      await API.request('POST', '/api/bid/company-info', {
+      const result = await API.request('POST', '/api/bid/company-info', {
         company_id: _currentCompanyId,
         category: _companyCategory,
         title,
-        content: content || '',
-        file_paths: '[]',
+        content: JSON.stringify(content),
+        file_paths: '{}',
         sort_order: sortOrder,
       });
+      _companyEditId = result.id;
       showToast('已添加', 'success');
     }
-    _companyEditId = null;
-    resetCompanyForm();
-    loadCompanyItems();
+    const activeBtn = document.querySelector('.company-cat-btn.active');
+    if (activeBtn) {
+      await loadCompanyItems();
+      if (_companyEditId) {
+        const data = await API.request('GET', `/api/bid/company-info?category=${_companyCategory}${_currentCompanyId ? '&company_id=' + _currentCompanyId : ''}`);
+        const item = data.items.find(i => i.id === _companyEditId);
+        if (item) {
+          renderCompanyForm(activeBtn.dataset.cat, item);
+          document.getElementById('company-cancel-btn').style.display = '';
+          updateCompanyFormTitle();
+        }
+      }
+    }
   } catch (e) {
     showToast('保存失败: ' + e.message, 'error');
   }
@@ -4169,25 +4442,23 @@ async function saveCompanyItem() {
 
 async function editCompanyItem(id) {
   try {
-    const data = await API.request('GET', `/api/bid/company-info`);
+    const data = await API.request('GET', `/api/bid/company-info${_currentCompanyId ? '?company_id=' + _currentCompanyId : ''}`);
     const item = data.items.find(i => i.id === id);
     if (!item) { showToast('未找到条目', 'error'); return; }
 
     _companyEditId = id;
-    document.getElementById('company-title-input').value = item.title || '';
-    document.getElementById('company-content-input').value = item.content || '';
-    document.getElementById('company-sort-input').value = item.sort_order || 0;
-    updateCompanyFormTitle();
-    document.getElementById('company-cancel-btn').style.display = '';
+    _companyEditData = item;
 
-    // Switch to the correct category tab
     document.querySelectorAll('.company-cat-btn').forEach(b => {
       b.classList.toggle('active', b.dataset.cat === item.category);
     });
     _companyCategory = item.category;
-    updateCompanyFormTitle();
 
-    // Scroll to form
+    renderCompanyForm(item.category, item);
+    document.getElementById('company-sort-input').value = item.sort_order || 0;
+    updateCompanyFormTitle();
+    document.getElementById('company-cancel-btn').style.display = '';
+
     document.querySelector('.upload-form').scrollIntoView({ behavior: 'smooth' });
   } catch (e) {
     showToast('加载失败: ' + e.message, 'error');
