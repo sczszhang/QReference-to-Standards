@@ -9,6 +9,8 @@ app = FastAPI(title="测绘规范知识库", version="1.0.0")
 
 def run_company_migration():
     """Add companies table and company_id column if they don't exist."""
+    import logging
+    logger = logging.getLogger(__name__)
     from sqlalchemy import inspect, text as sa_text
     engine = get_engine()
     inspector = inspect(engine)
@@ -16,6 +18,7 @@ def run_company_migration():
     # Ensure companies table exists
     if not inspector.has_table("companies"):
         companies.create(engine)
+        logger.info("Created companies table")
 
     # Seed default company if table is empty
     conn = get_connection()
@@ -24,6 +27,7 @@ def run_company_migration():
         if not existing:
             conn.execute(companies.insert().values(name="默认公司"))
             conn.commit()
+            logger.info("Seeded default company")
     finally:
         conn.close()
 
@@ -39,6 +43,7 @@ def run_company_migration():
                 if default:
                     conn.execute(company_info.update().values(company_id=default.id))
                 conn.commit()
+                logger.info("Migrated company_info table: added company_id column")
             finally:
                 conn.close()
 
