@@ -101,6 +101,7 @@ class DocumentResponse(BaseModel):
     doc_type: Optional[str] = None
     clause_count: int = 0
     chunk_count: int = 0
+    qmd_status: Optional[str] = None
 
 
 class DocumentListResponse(BaseModel):
@@ -187,24 +188,11 @@ class PagesMdRequest(BaseModel):
 
 # ── Writing Workbench ──
 
-class OutlineRequest(BaseModel):
-    doc_type: str = Field(..., min_length=1, max_length=50)
-    title: str = Field(..., min_length=1, max_length=200)
-    issuing_office: Optional[str] = Field(None, max_length=200)
-    recipient: Optional[str] = Field(None, max_length=200)
-    cc: Optional[str] = Field(None, max_length=200)
-    date: Optional[str] = Field(None, max_length=50)
-    attachment: Optional[str] = Field(None, max_length=500)
-    outline: List[str] = Field(..., min_length=1)
-    word_count: int = Field(default=1500, ge=100, le=10000, description="目标字数")
-
-
 class DraftRequest(BaseModel):
     session_id: str
     outline: List[str] = Field(..., min_length=1)
     word_count: Optional[int] = Field(default=None, ge=100, le=10000)
     style_preset: Optional[str] = Field(default=None, pattern=r"^(official|technical|notice|request|summary|)$")
-
 
 
 class StylePresetInfo(BaseModel):
@@ -227,11 +215,11 @@ class WritingSessionResponse(BaseModel):
 
 class ChangeItem(BaseModel):
     type: str = Field(..., pattern=r"^(format|language|error|structure)$")
-    severity: str = Field(..., pattern=r"^(error|warning|suggestion)$")
+    severity: str = Field("suggestion", pattern=r"^(error|warning|suggestion)$")
     original: str
     revised: str
     reason: str
-    source: str
+    source: str = ""
 
 
 class ChatRequest(BaseModel):
@@ -272,84 +260,10 @@ class PolishResponse(BaseModel):
     changes: List[ChangeItem] = []
 
 
-class WritingSessionListItem(BaseModel):
-    session_id: str
-    title: str
-    doc_type: str
-    status: str
-    created_at: str
-    updated_at: str
-
-
-class HumanizeRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=50000)
-    mode: str = Field(default="roleplay", pattern=r"^(roleplay|analysis|academic|literary|hybrid)$")
-
-
-class TextMetrics(BaseModel):
-    burstiness: float = 0.0
-    vocabulary_diversity: float = 0.0
-    sentence_count: int = 0
-    avg_sentence_length: float = 0.0
-
-
-class HumanizeResponse(BaseModel):
-    humanized_text: str
-    mode: str
-    error: Optional[str] = None
-    metrics_before: Optional[TextMetrics] = None
-    metrics_after: Optional[TextMetrics] = None
-
-
-class OutlineResponse(BaseModel):
-    outline: List[str]
-    suggestions: List[str] = []
-    session_id: Optional[str] = None
-    fallback_message: Optional[str] = None
-
-
 class DraftResponse(BaseModel):
     session_id: str
     final_text: str
     error: Optional[str] = None
-
-
-# ── Document Writing Assistant ──
-
-class WritingOptions(BaseModel):
-    check_format: bool = True
-    check_language: bool = True
-    check_errors: bool = True
-
-
-class WritingRequest(BaseModel):
-    doc_type: str = Field(..., min_length=1, max_length=50)
-    input_method: str = Field(..., pattern=r"^(paste|upload)$")
-    input_text: Optional[str] = Field(None, max_length=50000)
-    options: WritingOptions = Field(default_factory=WritingOptions)
-
-    @model_validator(mode="after")
-    def validate_paste_has_text(self):
-        if self.input_method == "paste" and not self.input_text:
-            raise ValueError("input_text is required when input_method is 'paste'")
-        return self
-
-
-class StandardRef(BaseModel):
-    doc_code: str
-    clause_number: str = ""
-    clause_title: str = ""
-    content: str = ""
-
-
-class WritingResponse(BaseModel):
-    session_id: str
-    doc_type: str
-    input_method: str
-    revised_text: str
-    changes: List[ChangeItem] = []
-    referenced_standards: List[StandardRef] = []
-    word_download_url: Optional[str] = None
 
 
 # ── Bid / 标书制作 ──
@@ -400,6 +314,10 @@ class BidChapterRequest(BaseModel):
     total_chapters: int
 
 
+class BidGenerateAllRequest(BaseModel):
+    session_id: str
+
+
 class BidOutlineResponse(BaseModel):
     outline: List[BidOutlineNode]
 
@@ -407,15 +325,17 @@ class BidOutlineResponse(BaseModel):
 # ── Company Info / 企业信息 ──
 
 class CompanyInfoCreate(BaseModel):
-    category: str = Field(..., pattern=r"^(basic_info|personnel|qualification|award|other)$")
+    company_id: Optional[int] = None
+    category: str = Field(..., pattern=r"^(basic_info|personnel|qualification|award|performance|other)$")
     title: str = Field(..., min_length=1, max_length=255)
-    content: str = ""
-    file_paths: str = "[]"
+    content: str = "{}"
+    file_paths: str = "{}"
     sort_order: int = 0
 
 
 class CompanyInfoUpdate(BaseModel):
-    category: Optional[str] = Field(None, pattern=r"^(basic_info|personnel|qualification|award|other)$")
+    company_id: Optional[int] = None
+    category: Optional[str] = Field(None, pattern=r"^(basic_info|personnel|qualification|award|performance|other)$")
     title: Optional[str] = Field(None, min_length=1, max_length=255)
     content: Optional[str] = None
     file_paths: Optional[str] = None
@@ -424,10 +344,11 @@ class CompanyInfoUpdate(BaseModel):
 
 class CompanyInfoResponse(BaseModel):
     id: int
+    company_id: Optional[int] = None
     category: str
     title: str
-    content: str = ""
-    file_paths: str = "[]"
+    content: str = "{}"
+    file_paths: str = "{}"
     sort_order: int = 0
     created_at: str = ""
     updated_at: str = ""
@@ -435,4 +356,24 @@ class CompanyInfoResponse(BaseModel):
 
 class CompanyInfoListResponse(BaseModel):
     items: List[CompanyInfoResponse]
+    total: int
+
+
+class CompanyCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class CompanyUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+
+
+class CompanyResponse(BaseModel):
+    id: int
+    name: str
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class CompanyListResponse(BaseModel):
+    items: List[CompanyResponse]
     total: int

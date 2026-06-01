@@ -11,13 +11,18 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 
 from app import config
-from app.database import get_connection, company_info
+from app.database import get_connection, company_info, companies
 from app.routers.dependencies import get_current_user
 from app.schemas.schemas import (
     BidAnalysisResponse,
     BidOutlineRequest,
     BidOutlineResponse,
     BidChapterRequest,
+    BidGenerateAllRequest,
+    CompanyCreate,
+    CompanyUpdate,
+    CompanyResponse,
+    CompanyListResponse,
     CompanyInfoCreate,
     CompanyInfoUpdate,
     CompanyInfoResponse,
@@ -182,7 +187,7 @@ async def generate_bid_chapter(
 
 @router.post("/generate-all")
 async def generate_all_chapters_endpoint(
-    req: BidChapterRequest,
+    req: BidGenerateAllRequest,
     user: dict = Depends(get_current_user),
 ):
     """Generate all chapters concurrently via SSE."""
@@ -330,27 +335,96 @@ async def get_bid_text(
     return {"text": "\n\n".join(texts)}
 
 
+# ── Companies CRUD Endpoints ──
+
+
+@router.get("/companies", response_model=CompanyListResponse)
+async def list_companies(user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    try:
+        rows = conn.execute(companies.select().order_by(companies.c.name)).fetchall()
+    finally:
+        conn.close()
+    items = [CompanyResponse(id=r.id, name=r.name, created_at=str(r.created_at or ""), updated_at=str(r.updated_at or "")) for r in rows]
+    return CompanyListResponse(items=items, total=len(items))
+
+
+@router.post("/companies", response_model=CompanyResponse)
+async def create_company(req: CompanyCreate, user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    try:
+        conn.execute(companies.insert().values(name=req.name))
+        conn.commit()
+        row = conn.execute(companies.select().order_by(companies.c.id.desc()).limit(1)).fetchone()
+        return CompanyResponse(id=row.id, name=row.name, created_at=str(row.created_at or ""), updated_at=str(row.updated_at or ""))
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
+@router.put("/companies/{company_id}", response_model=CompanyResponse)
+async def update_company(company_id: int, req: CompanyUpdate, user: dict = Depends(get_current_user)):
+    if not req.name:
+        raise HTTPException(status_code=400, detail="名称不能为空")
+    conn = get_connection()
+    try:
+        result = conn.execute(companies.update().where(companies.c.id == company_id).values(name=req.name))
+        conn.commit()
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="公司不存在")
+        row = conn.execute(companies.select().where(companies.c.id == company_id)).fetchone()
+        return CompanyResponse(id=row.id, name=row.name, created_at=str(row.created_at or ""), updated_at=str(row.updated_at or ""))
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
+@router.delete("/companies/{company_id}")
+async def delete_company(company_id: int, user: dict = Depends(get_current_user)):
+    conn = get_connection()
+    try:
+        conn.execute(company_info.delete().where(company_info.c.company_id == company_id))
+        result = conn.execute(companies.delete().where(companies.c.id == company_id))
+        conn.commit()
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="公司不存在")
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+    return {"detail": "已删除"}
+
+
 # ── Company Info CRUD Endpoints ──
 
 
 @router.get("/company-info", response_model=CompanyInfoListResponse)
 async def list_company_info(
     category: str = None,
+    company_id: int = None,
     user: dict = Depends(get_current_user),
 ):
-    """List company info, optionally filtered by category."""
+    """List company info, optionally filtered by category and/or company."""
     conn = get_connection()
     try:
+        query = company_info.select()
+        conditions = []
         if category:
-            rows = conn.execute(
-                company_info.select()
-                .where(company_info.c.category == category)
-                .order_by(company_info.c.sort_order)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                company_info.select().order_by(company_info.c.category, company_info.c.sort_order)
-            ).fetchall()
+            conditions.append(company_info.c.category == category)
+        if company_id:
+            conditions.append(company_info.c.company_id == company_id)
+        if conditions:
+            query = query.where(*conditions)
+        rows = conn.execute(query.order_by(company_info.c.category, company_info.c.sort_order)).fetchall()
     finally:
         conn.close()
 
@@ -358,10 +432,11 @@ async def list_company_info(
     for row in rows:
         items.append(CompanyInfoResponse(
             id=row.id,
+            company_id=row.company_id,
             category=row.category,
             title=row.title,
-            content=row.content or "",
-            file_paths=row.file_paths or "[]",
+            content=row.content or "{}",
+            file_paths=row.file_paths or "{}",
             sort_order=row.sort_order or 0,
             created_at=str(row.created_at) if row.created_at else "",
             updated_at=str(row.updated_at) if row.updated_at else "",
@@ -379,6 +454,7 @@ async def create_company_info(
     conn = get_connection()
     try:
         conn.execute(company_info.insert().values(
+            company_id=req.company_id,
             category=req.category,
             title=req.title,
             content=req.content,
@@ -406,6 +482,7 @@ async def create_company_info(
 
     return CompanyInfoResponse(
         id=new_id,
+        company_id=req.company_id,
         category=req.category,
         title=req.title,
         content=req.content,
@@ -453,10 +530,11 @@ async def update_company_info(
 
     return CompanyInfoResponse(
         id=row.id,
+        company_id=row.company_id,
         category=row.category,
         title=row.title,
-        content=row.content or "",
-        file_paths=row.file_paths or "[]",
+        content=row.content or "{}",
+        file_paths=row.file_paths or "{}",
         sort_order=row.sort_order or 0,
         created_at=str(row.created_at) if row.created_at else "",
         updated_at=str(row.updated_at) if row.updated_at else "",
@@ -480,10 +558,17 @@ async def delete_company_info(
 
         # Remove associated files
         if row.file_paths:
-            for fp in json.loads(row.file_paths):
-                p = Path(fp)
-                if p.exists():
-                    p.unlink(missing_ok=True)
+            existing = json.loads(row.file_paths)
+            if isinstance(existing, dict):
+                for fp in existing.values():
+                    p = Path(fp)
+                    if p.exists():
+                        p.unlink(missing_ok=True)
+            elif isinstance(existing, list):
+                for fp in existing:
+                    p = Path(fp)
+                    if p.exists():
+                        p.unlink(missing_ok=True)
 
         conn.execute(company_info.delete().where(company_info.c.id == item_id))
         conn.commit()
@@ -499,46 +584,91 @@ async def delete_company_info(
     return {"detail": "已删除"}
 
 
-@router.post("/company-info/{item_id}/upload")
+@router.post("/company-info/{item_id}/upload/{field_key}")
 async def upload_company_doc(
     item_id: int,
+    field_key: str,
     file: UploadFile = File(...),
     user: dict = Depends(get_current_user),
 ):
-    """Upload a scanned document for a company info entry."""
-    # Save file
-    ext = Path(file.filename).suffix if file.filename else ".pdf"
-    filename = f"company_{item_id}_{uuid.uuid4().hex}{ext}"
-    dest = COMPANY_DOCS_DIR / filename
-    content = await file.read()
-    dest.write_bytes(content)
+    """Upload a scanned document for a specific field of a company info entry."""
+    if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', field_key):
+        raise HTTPException(status_code=400, detail="无效的字段名")
 
-    # Update file_paths in DB
     conn = get_connection()
     try:
         row = conn.execute(
             company_info.select().where(company_info.c.id == item_id)
         ).fetchone()
         if not row:
-            dest.unlink(missing_ok=True)
             raise HTTPException(status_code=404, detail="条目不存在")
 
-        existing = json.loads(row.file_paths) if row.file_paths else []
-        existing.append(str(dest))
+        company_id = row.company_id or 0
+        ext = Path(file.filename).suffix if file.filename else ".pdf"
+        dest_dir = COMPANY_DOCS_DIR / str(company_id) / str(item_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        existing = json.loads(row.file_paths) if row.file_paths else {}
+        if isinstance(existing, list):
+            existing = {}
+        old_path = existing.get(field_key)
+        if old_path:
+            Path(old_path).unlink(missing_ok=True)
+
+        filename = f"{field_key}{ext}"
+        dest = dest_dir / filename
+        content = await file.read()
+        dest.write_bytes(content)
+
+        existing[field_key] = str(dest)
         conn.execute(
-            company_info.update()
-            .where(company_info.c.id == item_id)
-            .values(file_paths=json.dumps(existing, ensure_ascii=False))
+            company_info.update().where(company_info.c.id == item_id).values(
+                file_paths=json.dumps(existing, ensure_ascii=False)
+            )
         )
         conn.commit()
+
+        return {"detail": "上传成功", "field_key": field_key, "path": str(dest)}
     except HTTPException:
         raise
     except Exception as e:
         conn.rollback()
-        dest.unlink(missing_ok=True)
-        logger.exception("Failed to update file paths")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         conn.close()
 
-    return {"detail": "上传成功", "file_path": str(dest)}
+
+@router.delete("/company-info/{item_id}/files/{field_key}")
+async def delete_company_file(
+    item_id: int,
+    field_key: str,
+    user: dict = Depends(get_current_user),
+):
+    """Delete a specific file by field key."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            company_info.select().where(company_info.c.id == item_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="条目不存在")
+
+        existing = json.loads(row.file_paths) if row.file_paths else {}
+        if isinstance(existing, list):
+            existing = {}
+        old_path = existing.pop(field_key, None)
+        if old_path:
+            Path(old_path).unlink(missing_ok=True)
+
+        conn.execute(
+            company_info.update().where(company_info.c.id == item_id).values(
+                file_paths=json.dumps(existing, ensure_ascii=False)
+            )
+        )
+        conn.commit()
+        return {"detail": "已删除"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
