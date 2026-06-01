@@ -92,10 +92,17 @@ figures = Table(
     Column("created_at", DateTime, server_default=func.now()),
 )
 
-vss_clauses = Table(
-    "vss_clauses", metadata,
-    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), primary_key=True),
-    Column("embedding", Text, nullable=False),
+chunks = Table(
+    "chunks", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("chunk_id", String(200), unique=True, nullable=False),
+    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), nullable=True),
+    Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
+    Column("chunk_index", Integer, nullable=False),
+    Column("total_chunks", Integer, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("metadata_json", Text),
+    Column("created_at", DateTime, server_default=func.now()),
 )
 
 feedbacks = Table(
@@ -129,42 +136,6 @@ standard_assets = Table(
     Column("created_at", DateTime, server_default=func.now()),
 )
 
-clause_reviews = Table(
-    "clause_reviews", metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), nullable=False, unique=True),
-    Column("reviewer_id", Integer, ForeignKey("users.id", ondelete="SET NULL")),
-    Column("status", String(20), server_default=sa_text("'pending'")),
-    Column("started_at", DateTime),
-    Column("completed_at", DateTime),
-    Column("version", Integer, server_default=sa_text("1")),
-)
-
-review_comments = Table(
-    "review_comments", metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="CASCADE"), nullable=False),
-    Column("reviewer_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
-    Column("comment_type", String(20), server_default=sa_text("'general'")),
-    Column("target_text", String(500)),
-    Column("suggestion", Text),
-    Column("resolved", Integer, server_default=sa_text("0")),
-    Column("created_at", DateTime, server_default=func.now()),
-)
-
-review_audit_log = Table(
-    "review_audit_log", metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("doc_id", Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False),
-    Column("clause_id", Integer, ForeignKey("clauses.id", ondelete="SET NULL")),
-    Column("actor_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
-    Column("action", String(50), nullable=False),
-    Column("old_status", String(20)),
-    Column("new_status", String(20)),
-    Column("note", Text),
-    Column("created_at", DateTime, server_default=func.now()),
-)
-
 ocr_jobs = Table(
     "ocr_jobs", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -174,6 +145,27 @@ ocr_jobs = Table(
     Column("error_message", Text),
     Column("started_at", DateTime),
     Column("completed_at", DateTime),
+)
+
+company_info = Table(
+    "company_info", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("company_id", Integer, ForeignKey("companies.id"), nullable=True),
+    Column("category", String(50), nullable=False),
+    Column("title", String(255), nullable=False),
+    Column("content", Text),
+    Column("file_paths", Text, server_default=sa_text("'{}'")),
+    Column("sort_order", Integer, server_default=sa_text("0")),
+    Column("created_at", DateTime, server_default=func.now()),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
+)
+
+companies = Table(
+    "companies", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("name", String(255), nullable=False),
+    Column("created_at", DateTime, server_default=func.now()),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
 )
 
 
@@ -192,6 +184,8 @@ def _ensure_indexes():
 
         for table, idx_name, cols in [
             ("clauses", "idx_clauses_doc_id", ["doc_id"]),
+            ("chunks", "idx_chunks_doc_id", ["doc_id"]),
+            ("chunks", "idx_chunks_clause_id", ["clause_id"]),
             ("figures", "idx_figures_doc_id", ["doc_id"]),
             ("feedbacks", "idx_feedbacks_clause_id", ["clause_id"]),
             ("feedbacks", "idx_feedbacks_doc_id", ["doc_id"]),
@@ -397,6 +391,23 @@ def _ensure_columns():
                 conn.commit()
             except Exception as e:
                 logger.warning("Failed to add doc_type on documents: %s", e)
+                conn.rollback()
+    finally:
+        conn.close()
+
+    # ── documents: style_analyzed_at ──
+    inspector = inspect(engine)
+    doc_cols = [col["name"] for col in inspector.get_columns("documents")]
+    conn = get_connection()
+    try:
+        if "style_analyzed_at" not in doc_cols:
+            try:
+                conn.execute(sa_text(
+                    "ALTER TABLE documents ADD COLUMN style_analyzed_at DATETIME DEFAULT NULL"
+                ))
+                conn.commit()
+            except Exception as e:
+                logger.warning("Failed to add style_analyzed_at on documents: %s", e)
                 conn.rollback()
     finally:
         conn.close()

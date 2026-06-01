@@ -1,16 +1,53 @@
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from app.config import BASE_DIR, validate_config
-from app.database import init_db
-from app.routers import auth, documents, search, ask, users, catalog, feedback, writing
+from app.database import init_db, get_engine, get_connection, companies, company_info
+from app.routers import auth, documents, search, ask, users, catalog, feedback, writing, bid
 
 app = FastAPI(title="测绘规范知识库", version="1.0.0")
+
+
+def run_company_migration():
+    """Add companies table and company_id column if they don't exist."""
+    from sqlalchemy import inspect, text as sa_text
+    engine = get_engine()
+    inspector = inspect(engine)
+
+    # Ensure companies table exists
+    if not inspector.has_table("companies"):
+        companies.create(engine)
+
+    # Seed default company if table is empty
+    conn = get_connection()
+    try:
+        existing = conn.execute(companies.select().limit(1)).fetchone()
+        if not existing:
+            conn.execute(companies.insert().values(name="默认公司"))
+            conn.commit()
+    finally:
+        conn.close()
+
+    # Add company_id column to company_info
+    if inspector.has_table("company_info"):
+        cols = [c["name"] for c in inspector.get_columns("company_info")]
+        if "company_id" not in cols:
+            conn = get_connection()
+            try:
+                conn.execute(sa_text("ALTER TABLE company_info ADD COLUMN company_id INTEGER REFERENCES companies(id)"))
+                # Assign existing rows to default company
+                default = conn.execute(companies.select().limit(1)).fetchone()
+                if default:
+                    conn.execute(company_info.update().values(company_id=default.id))
+                conn.commit()
+            finally:
+                conn.close()
 
 
 @app.on_event("startup")
 def startup():
     validate_config()
     init_db()
+    run_company_migration()
     # Warm up DocumentIndexer in background so first real request doesn't stall
     import asyncio
     asyncio.get_event_loop().create_task(_warmup_document_indexer())
@@ -43,6 +80,7 @@ app.include_router(users.router)
 app.include_router(catalog.router)
 app.include_router(feedback.router)
 app.include_router(writing.router)
+app.include_router(bid.router)
 
 
 @app.get("/")
