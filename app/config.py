@@ -42,7 +42,8 @@ COOKIE_HTTPONLY = True
 COOKIE_MAX_AGE = ACCESS_TOKEN_EXPIRE_HOURS * 3600
 
 # Vector search config
-EMBEDDING_DIM = 768
+# Qwen3-Embedding-0.6B produces 1024-dim vectors
+EMBEDDING_DIM = 1024
 TOP_K = 10
 
 # ── Hybrid search tuning ──
@@ -95,6 +96,13 @@ REVIEW_HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("REVIEW_HEARTBEAT_INTERVAL_SEC
 # Standards archive dir
 STANDARDS_DIR = DATA_DIR / "standards"
 STANDARDS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ── Structured chunking config ──
+STRUCTURED_CHUNK_MERGE_THRESHOLD = int(os.getenv("STRUCTURED_CHUNK_MERGE_THRESHOLD", "150"))
+STRUCTURED_CHUNK_MERGE_TARGET = int(os.getenv("STRUCTURED_CHUNK_MERGE_TARGET", "300"))
+STRUCTURED_CHUNK_SPLIT_THRESHOLD = int(os.getenv("STRUCTURED_CHUNK_SPLIT_THRESHOLD", "600"))
+STRUCTURED_CHUNK_MAX_SIZE = int(os.getenv("STRUCTURED_CHUNK_MAX_SIZE", "800"))
 
 
 def validate_config():
