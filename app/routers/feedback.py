@@ -8,8 +8,6 @@ from app.routers.dependencies import get_current_user, require_admin
 from app.schemas.schemas import (
     FeedbackSubmit, FeedbackResponse, FeedbackListResponse, FeedbackUpdate
 )
-from app.services.vector_service import update_clause_vector
-
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/feedback", tags=["feedback"])
 
@@ -152,6 +150,14 @@ def update_feedback(feedback_id: int, req: FeedbackUpdate, admin: dict = Depends
         conn.close()
 
     if req.corrected_content and req.status == "completed":
-        update_clause_vector(feedback.clause_id, req.corrected_content)
+        conn = get_connection()
+        try:
+            conn.execute(
+                text("UPDATE clauses SET content = :content, is_corrected = 1 WHERE id = :id"),
+                {"content": req.corrected_content, "id": feedback.clause_id}
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     return {"message": "反馈已更新"}

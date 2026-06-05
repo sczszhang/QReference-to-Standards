@@ -2,21 +2,20 @@ import json
 import logging
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from starlette.background import BackgroundTask
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from app.routers.dependencies import get_current_user
 from app.schemas.schemas import (
     ChangeItem, ChatRequest, ChatResponse, CollectedInfo,
-    DraftRequest, DraftResponse, OutlineRequest, OutlineResponse,
-    PolishRequest, PolishResponse,
-    StandardRef, WritingResponse,
-    WritingSessionListItem, WritingSessionResponse,
+    DraftRequest, DraftResponse,
+    PolishRequest, PolishResponse, StylePresetInfo,
+    WritingSessionResponse,
 )
-from app.services.pdf_text_extractor import extract_text
+from app.services.llm_service import generate_stream
 from app.services.word_exporter import export_document
 from app.services.writing_assistant import WritingAssistant
 from app.services.writing_session_manager import WritingSessionManager
@@ -28,172 +27,92 @@ writing_assistant = WritingAssistant()
 session_manager = WritingSessionManager()
 
 
-@router.post("/assist", response_model=WritingResponse)
-async def writing_assist(
-    doc_type: str = Form(...),
-    input_method: str = Form(..., pattern=r"^(paste|upload)$"),
-    input_text: Optional[str] = Form(None),
-    file: Optional[UploadFile] = File(None),
-    options: str = Form('{"check_format":true,"check_language":true,"check_errors":true}'),
-    user: dict = Depends(get_current_user),
-):
-    """Process a document writing assistance request (legacy)."""
-    try:
-        options_dict = json.loads(options)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=422, detail="Invalid options JSON")
-
-    content = ""
-    if input_method == "paste":
-        if not input_text:
-            raise HTTPException(status_code=422, detail="input_text is required for paste method")
-        content = input_text
-    else:
-        if not file:
-            raise HTTPException(status_code=422, detail="file is required for upload method")
-        allowed_exts = {".pdf", ".doc", ".docx"}
-        ext = Path(file.filename).suffix.lower() if file.filename else ""
-        if ext not in allowed_exts:
-            raise HTTPException(status_code=422, detail="仅支持 PDF、DOC 和 DOCX 文件")
-
-        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(await file.read())
-
-        try:
-            content = extract_text(tmp_path)
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e))
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-    result = await writing_assistant.process(
-        doc_type=doc_type,
-        input_method=input_method,
-        content=content,
-        options=options_dict,
-    )
-
-    return WritingResponse(
-        session_id=result["session_id"],
-        doc_type=result["doc_type"],
-        input_method=result["input_method"],
-        revised_text=result["revised_text"],
-        changes=[ChangeItem(**c) for c in result["changes"]],
-        referenced_standards=[StandardRef(**s) for s in result["referenced_standards"]],
-        word_download_url=f"/api/writing/{result['session_id']}/download",
-    )
-
-
-@router.post("/generate-outline", response_model=OutlineResponse)
-async def generate_outline(
-    req: OutlineRequest,
-    user: dict = Depends(get_current_user),
-):
-    """Generate an optimized outline based on user input + retrieval context."""
-    result = await writing_assistant.generate_outline(
-        doc_type=req.doc_type,
-        title=req.title,
-        issuing_office=req.issuing_office,
-        recipient=req.recipient,
-        cc=req.cc,
-        date=req.date,
-        attachment=req.attachment,
-        outline=req.outline,
-    )
-
-    session = session_manager.create_session(
-        doc_type=req.doc_type,
-        title=req.title,
-        outline=result.get("outline", req.outline),
-        issuing_office=req.issuing_office,
-        recipient=req.recipient,
-        cc=req.cc,
-        date=req.date,
-        attachment=req.attachment,
-    )
-
-    return OutlineResponse(
-        outline=result.get("outline", req.outline),
-        suggestions=result.get("suggestions", []),
-        session_id=session["session_id"],
-        fallback_message=result.get("fallback_message"),
-    )
-
-
-@router.post("/generate-draft", response_model=DraftResponse)
-async def generate_draft(
+@router.post("/generate-draft-stream")
+async def generate_draft_stream(
     req: DraftRequest,
     user: dict = Depends(get_current_user),
 ):
-    """Generate full draft from confirmed outline."""
+    """Stream draft generation using SSE."""
     session = session_manager.get_session(req.session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=404, detail="会话不存在")
 
-    result = await writing_assistant.generate_draft(
-        doc_type=session["doc_type"],
-        title=session["title"],
+    wc = req.word_count or session.get("word_count", 1500)
+    sp = req.style_preset or session.get("style_preset", "")
+    prompt = writing_assistant.build_full_draft_prompt(
+        doc_type=session.get("doc_type", ""),
+        title=session.get("title", ""),
         issuing_office=session.get("issuing_office"),
         recipient=session.get("recipient"),
         cc=session.get("cc"),
         date=session.get("date"),
         attachment=session.get("attachment"),
         outline=req.outline,
+        word_count=wc,
+        style_preset=sp or None,
     )
 
-    session_manager.update_session(req.session_id, {
-        "outline": req.outline,
-        "final_text": result.get("final_text", ""),
-        "status": "draft",
-    })
+    async def event_generator():
+        full_text = ""
+        async for chunk in generate_stream(prompt, "你是一个党政机关公文写作专家。"):
+            full_text += chunk
+            yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
 
-    return DraftResponse(
-        session_id=req.session_id,
-        final_text=result.get("final_text", ""),
-        error=result.get("error"),
+        session_manager.update_session(req.session_id, {
+            "outline": req.outline,
+            "final_text": full_text,
+            "status": "draft",
+        })
+        yield f"data: {json.dumps({'chunk': '', 'done': True})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
     )
 
 
-@router.get("/sessions", response_model=List[WritingSessionListItem])
-async def list_sessions(
+@router.get("/style-presets", response_model=List[StylePresetInfo])
+async def list_style_presets(
     user: dict = Depends(get_current_user),
 ):
-    """List all writing sessions for the current user."""
-    return session_manager.list_sessions()
+    """List available writing style presets."""
+    from app.services.prompts.style_presets import get_preset_info
+    return [StylePresetInfo(**p) for p in get_preset_info()]
 
 
-@router.get("/sessions/{session_id}", response_model=WritingSessionResponse)
-async def get_session(
+@router.get("/{session_id}/download-md")
+async def download_markdown(
     session_id: str,
     user: dict = Depends(get_current_user),
 ):
-    """Get a specific writing session by ID."""
+    """Download a session document as Markdown."""
     session = session_manager.get_session(session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    return WritingSessionResponse(
-        session_id=session["session_id"],
-        doc_type=session["doc_type"],
-        title=session["title"],
-        status=session["status"],
-        outline=session.get("outline", []),
-        final_text=session.get("final_text", ""),
-        history=session.get("history", []),
-        created_at=session.get("created_at", ""),
-        updated_at=session.get("updated_at", ""),
+        session = writing_assistant.load_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    text = session.get("final_text", session.get("revised_text", ""))
+    if not text:
+        raise HTTPException(status_code=404, detail="没有可导出的内容")
+
+    # Strip HTML tags if present (draft editor stores HTML)
+    import re
+    text = re.sub(r'<[^>]+>', '', text)
+    # Convert <br> to newlines
+    text = text.replace('<br>', '\n').replace('<br/>', '\n').replace('<br />', '\n')
+    # Decode HTML entities
+    text = text.replace('&amp;', '&').replace('&lt;', '<').replace('&gt;', '>').replace('&nbsp;', ' ')
+
+    title = session.get("title", session.get("doc_type", "文稿"))
+    filename = f"{title}.md"
+
+    return Response(
+        content=text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-@router.delete("/sessions/{session_id}")
-async def delete_session(
-    session_id: str,
-    user: dict = Depends(get_current_user),
-):
-    """Delete a writing session."""
-    if not session_manager.delete_session(session_id):
-        raise HTTPException(status_code=404, detail="Session not found")
-    return {"ok": True}
 
 
 @router.get("/{session_id}/download")
@@ -206,7 +125,7 @@ async def download_document(
     if not session:
         session = writing_assistant.load_session(session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found or expired")
+        raise HTTPException(status_code=404, detail="会话不存在或已过期")
 
     with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:
         output_path = Path(tmp.name)
@@ -236,7 +155,7 @@ async def chat(
     if req.session_id:
         session = session_manager.get_session(req.session_id)
         if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
+            raise HTTPException(status_code=404, detail="会话不存在")
     else:
         session = session_manager.create_session()
 
@@ -290,7 +209,7 @@ async def get_chat_session(
     """Get a chat session with full state."""
     session = session_manager.get_session(session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=404, detail="会话不存在")
 
     return WritingSessionResponse(
         session_id=session["session_id"],
@@ -314,10 +233,12 @@ async def confirm_outline_and_generate(
     """Confirm outline and generate full draft."""
     session = session_manager.get_session(session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=404, detail="会话不存在")
 
     collected = session.get("collected_info", {})
 
+    wc = req.word_count or int(collected.get("word_count", session.get("word_count", 1500)))
+    sp = req.style_preset or session.get("style_preset", "")
     result = await writing_assistant.generate_draft(
         doc_type=collected.get("doc_type", session.get("doc_type", "")),
         title=collected.get("topic", session.get("title", "")),
@@ -327,6 +248,8 @@ async def confirm_outline_and_generate(
         date=collected.get("date"),
         attachment=collected.get("attachment"),
         outline=req.outline,
+        word_count=wc,
+        style_preset=sp or None,
     )
 
     session_manager.update_session(session_id, {
@@ -351,11 +274,18 @@ async def polish_draft_text(
     """Polish selected text or full draft."""
     session = session_manager.get_session(session_id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=404, detail="会话不存在")
 
     result = await writing_assistant.polish_text(req.text, req.scope)
 
+    changes = []
+    for c in result.get("changes", []):
+        try:
+            changes.append(ChangeItem(**c))
+        except Exception:
+            logger.warning("Skipping malformed change item: %s", c)
+
     return PolishResponse(
         polished_text=result["polished_text"],
-        changes=[ChangeItem(**c) for c in result.get("changes", [])],
+        changes=changes,
     )

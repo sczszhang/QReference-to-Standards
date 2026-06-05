@@ -312,10 +312,12 @@ class BidChapterRequest(BaseModel):
     chapter_title: str
     chapter_index: int
     total_chapters: int
+    company_id: Optional[int] = None
 
 
 class BidGenerateAllRequest(BaseModel):
     session_id: str
+    company_id: Optional[int] = None
 
 
 class BidOutlineResponse(BaseModel):

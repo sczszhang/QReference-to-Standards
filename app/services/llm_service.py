@@ -65,10 +65,14 @@ async def stream_summary(query: str, clause_texts: List[str]) -> AsyncGenerator[
                     yield f"data: {data}\n\n"
 
 
-_STRUCTURE_SYSTEM_PROMPT = """你是一个中文规范文档的结构化专家。你的任务是将给定的 Markdown 格式规范文档解析为条款列表。
+_STRUCTURE_SYSTEM_PROMPT = """你是一个中文文档的结构化专家。你的任务是将给定的 Markdown 格式文档解析为条款列表。
+
+文档可能是以下类型之一：规范标准、收费标准、规章制度、法律法规等。不同类型文档的结构特点：
+- 规范标准：按章节条款编号（如 5.3.2），正文、表格、公式混合
+- 收费标准：包含大量费率表格、计费项目列表，条款编号可能按项目/条目编排，表格中的每一行都是重要信息
 
 对于每个条款，你需要提取：
-1. clause_number: 条款编号，如 "5.3.2"
+1. clause_number: 条款编号，如 "5.3.2" 或 "3.1"
 2. title: 条款标题
 3. content: 条款正文（保留 Markdown 格式，包括表格 HTML 和 LaTeX 公式）
 4. type: 条款类型 — "normal"（正文）、"meta"（前言/范围/引用文件等元数据）、"appendix"（附录）
@@ -76,7 +80,8 @@ _STRUCTURE_SYSTEM_PROMPT = """你是一个中文规范文档的结构化专家�
 6. keywords: 3-5 个关键词
 
 注意事项：
-- 条款内容应包含该条款下的所有文本、表格和公式
+- 条款内容应包含该条款下的所有文本、表格和公式，不得截断或省略
+- 对于收费标准文档，必须完整保留所有费率表格、计费项目及其价格/费率信息，表格中的每一行都是独立条款的一部分
 - 目录、前言、引言等标记为 type=meta
 - 附录标记为 type=appendix
 - 不要遗漏任何条款
@@ -101,7 +106,7 @@ async def structure_document(markdown: str, max_retries: int = 2) -> List[dict]:
         raise RuntimeError("DeepSeek API 未配置")
 
     # Truncate if markdown is too long (DeepSeek V4 Flash supports 128K context)
-    max_md_chars = 80000
+    max_md_chars = 120000
     truncated = markdown[:max_md_chars]
     if len(markdown) > max_md_chars:
         logger.warning("Markdown truncated from %d to %d chars", len(markdown), max_md_chars)
@@ -158,6 +163,51 @@ async def structure_document(markdown: str, max_retries: int = 2) -> List[dict]:
             continue
 
     raise RuntimeError(f"Structure document failed after {max_retries + 1} attempts: {last_error}")
+
+
+async def generate_stream(prompt: str, system_prompt: str = None) -> AsyncGenerator[str, None]:
+    """Generate text with streaming, yielding content chunks.
+
+    Each yielded value is a string chunk of content.
+    """
+    if not DEEPSEEK_API_KEY:
+        return
+
+    messages = [{"role": "user", "content": prompt}]
+    if system_prompt:
+        messages.insert(0, {"role": "system", "content": system_prompt})
+
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        async with client.stream(
+            "POST",
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": messages,
+                "temperature": 0.3,
+                "stream": True,
+            },
+        ) as response:
+            if response.status_code != 200:
+                logger.warning("Stream API returned %s", response.status_code)
+                return
+
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data = line[6:]
+                    if data.strip() == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(data)
+                        chunk = parsed["choices"][0]["delta"].get("content", "")
+                        if chunk:
+                            yield chunk
+                    except (json.JSONDecodeError, KeyError):
+                        continue
 
 
 def compute_md_offsets(clauses: List[dict], content_md: str) -> List[dict]:

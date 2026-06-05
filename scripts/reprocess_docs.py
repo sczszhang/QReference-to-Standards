@@ -79,15 +79,7 @@ def reprocess(doc_id: int):
     # 删除旧数据
     conn = get_connection()
     try:
-        clause_ids = [r.id for r in conn.execute(
-            text("SELECT id FROM clauses WHERE doc_id = :id"), {"id": doc_id}
-        ).fetchall()]
-        if clause_ids:
-            placeholders = ", ".join(f":id_{i}" for i in range(len(clause_ids)))
-            conn.execute(
-                text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
-                {f"id_{i}": cid for i, cid in enumerate(clause_ids)}
-            )
+        conn.execute(text("DELETE FROM chunks WHERE doc_id = :id"), {"id": doc_id})
         conn.execute(text("DELETE FROM clauses WHERE doc_id = :id"), {"id": doc_id})
         conn.execute(text("DELETE FROM figures WHERE doc_id = :id"), {"id": doc_id})
         conn.commit()

@@ -160,7 +160,13 @@ function escapeRegex(str) {
 function renderMarkdown(text, docId) {
   if (typeof marked !== 'undefined') {
     try {
-      const withImages = text.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
+      // Protect math blocks so marked doesn't escape backslashes inside them
+      const mathBlocks = [];
+      const protect = (m) => { mathBlocks.push(m); return `\x00MATH${mathBlocks.length - 1}\x00`; };
+      let protectedText = text
+        .replace(/\$\$[\s\S]*?\$\$/g, protect)
+        .replace(/\$[^\$\n]*?\$/g, protect);
+      const withImages = protectedText.replace(/!\[([^\]]*)\]\(figure:\/\/(\d+)\)/g,
         (match, alt, figId) => {
           const label = alt || '图表';
           return `<figure class="result-figure-wrapper"><img src="/api/documents/${docId}/figure/${figId}" alt="${escapeHtml(label)}" class="result-figure" loading="lazy"><figcaption>${escapeHtml(label)}</figcaption></figure>`;
@@ -170,6 +176,8 @@ function renderMarkdown(text, docId) {
       let html = marked.parse(noStrikethrough, { breaks: true });
       html = html.replace(/<table>/g, '<div class="result-table-wrapper"><span class="result-table-label">表格</span><table>');
       html = html.replace(/<\/table>/g, '</table></div>');
+      // Restore math blocks
+      html = html.replace(/\x00MATH(\d+)\x00/g, (_, i) => mathBlocks[parseInt(i)]);
       return html;
     } catch (e) { /* fall through to plain text */ }
   }
@@ -1114,7 +1122,7 @@ async function initAdminPage() {
     for (const doc of docs) {
       const progressHtml = statusProgressHtml(doc);
       html += `
-        <tr>
+        <tr data-status="${doc.status}" data-md-status="${doc.md_status || ''}" data-doc-type="${doc.doc_type}">
           <td style="color:var(--text-primary);font-weight:500">${escapeHtml(doc.title)}</td>
           <td>${escapeHtml(doc.code || '-')}</td>
           <td>${renderDocTypeBadge(doc.doc_type)}</td>
@@ -1183,16 +1191,22 @@ async function initAdminPage() {
   }
 
   const statusTimer = setInterval(async () => {
-    // 只要是 pending/processing 状态就持续刷新（包括刚上传的文档）
-    const rows = docTable.querySelectorAll('tr');
+    // 只刷新真正处理中的文档：pending/processing 状态，或正在结构化/索引的
+    // 规范类待人工审核（status=done + md_status=pending）不触发刷新
+    const rows = docTable.querySelectorAll('tr[data-status]');
     let hasActive = false;
     for (const row of rows) {
-      if (row.querySelector('.status-pending, .status-processing')) {
+      const status = row.dataset.status;
+      const mdStatus = row.dataset.mdStatus;
+      if (status === 'pending' || status === 'processing') {
+        hasActive = true; break;
+      }
+      if (status === 'done' && (mdStatus === 'structuring' || mdStatus === 'indexing')) {
         hasActive = true; break;
       }
     }
     if (hasActive) loadDocuments();
-  }, 3000);
+  }, 5000); // 5 秒一次，避免过度刷新
 
   window.deleteDoc = async (id) => {
     if (!confirm('确定删除此文档？')) return;
@@ -2342,7 +2356,7 @@ async function saveMdReview(opts = {}) {
   mdReviewState.saving = true;
   updateMdReviewHints();
   try {
-    await API.put(`/api/documents/${mdReviewState.docId}/standards-md`, { content_md: content });
+    await API.put(`/api/documents/${mdReviewState.docId}/md`, { content_md: content });
     mdReviewState.dirty = false;
     if (!opts.silent) showToast('已保存', 'success');
   } catch (e) {
@@ -2369,7 +2383,7 @@ async function rebuildMdReviewIndex() {
   btn.disabled = true;
   btn.textContent = '重建中...';
   try {
-    const res = await API.post(`/api/documents/${mdReviewState.docId}/split-local`);
+    const res = await API.post(`/api/documents/${mdReviewState.docId}/structure`);
     showToast(res.message || '重建完成', 'success');
     loadDocuments();
   } catch (e) {
@@ -4047,7 +4061,7 @@ const COMPANY_CATEGORY_CONFIG = {
   basic_info: {
     label: '单位概况',
     fields: [
-      { key: 'title', label: '公司名称', type: 'text' },
+      { key: 'description', label: '公司简介', type: 'textarea', placeholder: '请填写单位详细介绍、主营业务、规模等…' },
     ],
     fileFields: [],
   },
@@ -4333,7 +4347,8 @@ async function loadCompanyItems() {
 
     const config = COMPANY_CATEGORY_CONFIG[_companyCategory];
     let html = '';
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const content = (() => { try { return JSON.parse(item.content || '{}'); } catch { return {}; } })();
       const filePaths = (() => { try { return JSON.parse(item.file_paths || '{}'); } catch { return {}; } })();
 
@@ -4355,9 +4370,10 @@ async function loadCompanyItems() {
         }).join('');
       }
 
-      html += `<div class="company-item">
+      html += `<div class="company-item" draggable="true" data-id="${item.id}" data-sort-order="${i}">
         <div style="display:flex;justify-content:space-between;align-items:flex-start">
-          <div>
+          <div style="flex:1">
+            <div style="font-size:12px;color:var(--text-muted);cursor:grab;margin-bottom:2px">⠿</div>
             <strong style="font-size:15px;color:var(--text-primary)">${escapeHtml(item.title)}</strong>
             ${summary ? `<div style="font-size:13px;color:var(--text-secondary);margin-top:4px">${escapeHtml(summary)}</div>` : ''}
             ${fileStatusHtml ? `<div style="font-size:12px;margin-top:4px">${fileStatusHtml}</div>` : ''}
@@ -4370,6 +4386,55 @@ async function loadCompanyItems() {
       </div>`;
     }
     container.innerHTML = html;
+
+    // Drag-and-drop reorder
+    let dragSrcEl = null;
+    const itemsEls = container.querySelectorAll('.company-item');
+    itemsEls.forEach(el => {
+      el.addEventListener('dragstart', function(e) {
+        dragSrcEl = this;
+        this.style.opacity = '0.4';
+        e.dataTransfer.effectAllowed = 'move';
+      });
+      el.addEventListener('dragend', function() {
+        this.style.opacity = '1';
+        itemsEls.forEach(c => c.classList.remove('drag-over'));
+      });
+      el.addEventListener('dragover', function(e) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        itemsEls.forEach(c => c.classList.remove('drag-over'));
+        this.classList.add('drag-over');
+      });
+      el.addEventListener('drop', async function(e) {
+        e.preventDefault();
+        this.classList.remove('drag-over');
+        if (dragSrcEl && dragSrcEl !== this) {
+          const parent = container;
+          const siblings = [...parent.querySelectorAll('.company-item')];
+          const fromIdx = siblings.indexOf(dragSrcEl);
+          const toIdx = siblings.indexOf(this);
+          if (fromIdx < toIdx) {
+            this.parentNode.insertBefore(dragSrcEl, this.nextSibling);
+          } else {
+            this.parentNode.insertBefore(dragSrcEl, this);
+          }
+          // Send new order
+          const reordered = [...parent.querySelectorAll('.company-item')];
+          const payload = reordered.map((el, idx) => ({
+            id: parseInt(el.dataset.id),
+            sort_order: idx,
+          }));
+          try {
+            await API.request('POST', '/api/bid/company-info/reorder', payload);
+          } catch (err) {
+            showToast('排序保存失败', 'error');
+            loadCompanyItems(); // revert
+          }
+        }
+        dragSrcEl = null;
+      });
+    });
   } catch (e) {
     container.innerHTML = `<p style="color:var(--danger);font-size:14px">加载失败: ${escapeHtml(e.message)}</p>`;
   }
@@ -4379,12 +4444,17 @@ async function saveCompanyItem() {
   const config = COMPANY_CATEGORY_CONFIG[_companyCategory];
   if (!config) return;
 
-  const titleField = document.getElementById('field-title');
-  const title = titleField ? titleField.value.trim() : '';
-
-  if (!title) {
-    showToast('请输入名称/标题', 'error');
-    return;
+  let title;
+  if (_companyCategory === 'basic_info') {
+    const company = _companies.find(c => c.id === _currentCompanyId);
+    title = company ? company.name : '单位简介';
+  } else {
+    const titleField = document.getElementById('field-title');
+    title = titleField ? titleField.value.trim() : '';
+    if (!title) {
+      showToast('请输入名称/标题', 'error');
+      return;
+    }
   }
 
   const content = {};
@@ -4399,7 +4469,7 @@ async function saveCompanyItem() {
     else if (content.contract_type === '委托') delete content.client_name;
   }
 
-  const sortOrder = parseInt(document.getElementById('company-sort-input').value) || 0;
+  const sortOrder = 0;
 
   try {
     if (_companyEditId) {
@@ -4455,7 +4525,6 @@ async function editCompanyItem(id) {
     _companyCategory = item.category;
 
     renderCompanyForm(item.category, item);
-    document.getElementById('company-sort-input').value = item.sort_order || 0;
     updateCompanyFormTitle();
     document.getElementById('company-cancel-btn').style.display = '';
 

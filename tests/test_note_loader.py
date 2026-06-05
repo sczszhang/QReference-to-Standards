@@ -1,5 +1,6 @@
 """Tests for app.services.note_loader."""
 
+import json
 import pytest
 
 from app.services.note_loader import NoteLoader
@@ -7,48 +8,23 @@ from app.services.note_loader import NoteLoader
 
 @pytest.fixture
 def note_loader(tmp_path):
-    """Create a NoteLoader backed by a temp directory with sample note files."""
+    """Create a NoteLoader backed by a temp dir with a JSON note file."""
     notes_dir = tmp_path / "writing-notes"
     notes_dir.mkdir()
 
-    doc_type_content = """\
-## 常用文种写作要求速查
-
-### 一、通知写作要求
-
-#### （一）适用范围
-
-通知适用于发布、传达要求。
-
-#### （二）常见分类
-
-| 类别 | 用途 |
-|------|------|
-| 指示性通知 | 向下级机关布置工作 |
-
-### 二、报告写作要求
-
-#### （一）适用范围
-
-报告适用于向上级机关汇报工作。
-
-#### （二）常见分类
-
-| 类别 | 用途 |
-|------|------|
-| 工作报告 | 汇报一定时期内的工作进展情况 |
-
-### 三、请示写作要求
-
-#### （一）适用范围
-
-请示适用于向上级机关请求指示、批准。
-"""
-    (notes_dir / "文种要求.md").write_text(doc_type_content, encoding="utf-8")
-
-    (notes_dir / "格式规范笔记.md").write_text("格式规范内容", encoding="utf-8")
-    (notes_dir / "用语速查.md").write_text("用语速查内容", encoding="utf-8")
-    (notes_dir / "常见错误.md").write_text("常见错误内容", encoding="utf-8")
+    data = {
+        "格式规范笔记": "格式规范内容",
+        "公文用语速查笔记": "用语速查内容",
+        "常见错误笔记": "常见错误内容",
+        "常用文种写作要求速查": {
+            "通知": "### 一、通知写作要求\n\n#### （一）适用范围\n\n通知适用于发布、传达要求。\n\n#### （二）常见分类\n\n| 类别 | 用途 |\n|------|------|\n| 指示性通知 | 向下级机关布置工作 |",
+            "报告": "### 二、报告写作要求\n\n#### （一）适用范围\n\n报告适用于向上级机关汇报工作。\n\n#### （二）常见分类\n\n| 类别 | 用途 |\n|------|------|\n| 工作报告 | 汇报一定时期内的工作进展情况 |",
+            "请示": "### 三、请示写作要求\n\n#### （一）适用范围\n\n请示适用于向上级机关请求指示、批准。",
+        },
+    }
+    (notes_dir / "范文写作技巧.json").write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
     return NoteLoader(notes_dir=notes_dir)
 
@@ -60,7 +36,6 @@ class TestLoadDocTypeSection:
         assert "适用范围" in section
         assert "指示性通知" in section
         assert "二、报告" not in section
-        assert "三、请示" not in section
 
     def test_load_报告_section(self, note_loader):
         section = note_loader.load_doc_type_section("报告")
@@ -68,7 +43,6 @@ class TestLoadDocTypeSection:
         assert "向上级机关汇报工作" in section
         assert "工作报告" in section
         assert "一、通知" not in section
-        assert "三、请示" not in section
 
     def test_unknown_doc_type_returns_empty(self, note_loader):
         assert note_loader.load_doc_type_section("通报") == ""

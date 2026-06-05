@@ -127,7 +127,7 @@
         <div class="chat-settings">
           <div class="chat-setting-item">
             <label for="chat-word-count">字数</label>
-            <input type="number" id="chat-word-count" value="1500" min="100" max="10000" step="100">
+            <input type="number" id="chat-word-count" value="500" min="100" max="10000" step="100">
           </div>
           <div class="chat-setting-item">
             <label for="chat-style-preset">风格</label>
@@ -166,7 +166,7 @@
         <div class="outline-card-body">
           <div class="outline-word-count">
             <label for="wb-word-count">目标字数</label>
-            <input type="number" id="wb-word-count" value="1500" min="100" max="10000" step="100">
+            <input type="number" id="wb-word-count" value="500" min="100" max="10000" step="100">
           </div>
           <div class="outline-style-row">
             <label for="wb-style-preset">写作风格</label>
@@ -195,7 +195,6 @@
           <div class="draft-title" id="draft-title"></div>
           <div class="draft-actions">
             <button class="btn btn-ghost btn-sm" onclick="polishFullText()">AI 润色全文</button>
-            <button class="btn btn-ghost btn-sm" onclick="openHumanizePopup()">AI 去AI化</button>
             <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchWord()">导出 Word</button>
             <button class="btn btn-ghost btn-sm" onclick="exportWorkbenchMarkdown()">导出 Markdown</button>
           </div>
@@ -219,114 +218,6 @@
         </div>
       </div>
 
-      <!-- Polish Popup -->
-      <div class="polish-popup" id="polish-popup" style="display:none">
-        <div class="polish-popup-header">
-          <strong>AI 润色建议</strong>
-          <button onclick="closePolishPopup()">&times;</button>
-        </div>
-        <div class="polish-popup-body">
-          <div class="polish-diff" id="polish-diff"></div>
-        </div>
-        <div class="polish-popup-actions">
-          <button class="btn btn-ghost" onclick="closePolishPopup()">取消</button>
-          <button class="btn btn-primary" onclick="acceptPolish()">应用修改</button>
-        </div>
-      </div>
-
-      <!-- Humanize Popup -->
-      <div class="popup-backdrop" id="humanize-popup-backdrop" style="display:none" onclick="closeHumanizePopup()"></div>
-      <div class="humanize-popup" id="humanize-popup" style="display:none">
-        <div class="humanize-popup-inner">
-          <div class="humanize-popup-header">
-            <strong>AI 去AI化</strong>
-            <span class="humanize-hint">降低AI检测分数，使文本更自然</span>
-            <button class="humanize-close-btn" onclick="closeHumanizePopup()">&times;</button>
-          </div>
-          <div class="humanize-popup-body">
-            <div class="humanize-input-section">
-              <label class="humanize-label">输入文本</label>
-              <textarea id="humanize-input" rows="6" placeholder="粘贴 AI 生成的文本..."></textarea>
-            </div>
-            <div class="humanize-mode-section">
-              <label class="humanize-label">优化模式</label>
-              <select id="humanize-mode" class="humanize-select">
-                <option value="hybrid">分析+改写混合模式（推荐）</option>
-                <option value="roleplay">角色化叙事重构</option>
-                <option value="analysis">AI特征分析与指导</option>
-                <option value="academic">学术论文人类化</option>
-                <option value="literary">文学散文深度优化</option>
-              </select>
-            </div>
-            <div class="humanize-action-row">
-              <button class="btn btn-primary" id="humanize-btn" onclick="doHumanize()">开始去AI化</button>
-            </div>
-            <div id="humanize-result-section" style="display:none">
-              <div class="humanize-compare">
-                <div class="humanize-col">
-                  <label class="humanize-label">原文</label>
-                  <div class="humanize-text-box" id="humanize-original"></div>
-                </div>
-                <div class="humanize-col">
-                  <label class="humanize-label">去AI化后</label>
-                  <div class="humanize-text-box" id="humanize-result"></div>
-                </div>
-              </div>
-              <div class="humanize-metrics" id="humanize-metrics" style="display:none">
-                <div class="humanize-metrics-title">文本指标对比</div>
-                <div class="humanize-metrics-grid">
-                  <div class="humanize-metric-item">
-                    <span class="humanize-metric-label">Burstiness（句长变化度）</span>
-                    <span class="humanize-metric-values">
-                      <span class="humanize-metric-before" id="hm-burstiness-before">0</span>
-                      <span class="humanize-metric-arrow">→</span>
-                      <span class="humanize-metric-after" id="hm-burstiness-after">0</span>
-                    </span>
-                    <span class="humanize-metric-desc">越高越好，自然文本句长有起伏</span>
-                  </div>
-                  <div class="humanize-metric-item">
-                    <span class="humanize-metric-label">词汇多样性</span>
-                    <span class="humanize-metric-values">
-                      <span class="humanize-metric-before" id="hm-vocab-before">0</span>
-                      <span class="humanize-metric-arrow">→</span>
-                      <span class="humanize-metric-after" id="hm-vocab-after">0</span>
-                    </span>
-                    <span class="humanize-metric-desc">越高越好，用词更丰富</span>
-                  </div>
-                  <div class="humanize-metric-item">
-                    <span class="humanize-metric-label">句子数</span>
-                    <span class="humanize-metric-values">
-                      <span id="hm-sentences-before">0</span>
-                      <span class="humanize-metric-arrow">→</span>
-                      <span id="hm-sentences-after">0</span>
-                    </span>
-                  </div>
-                  <div class="humanize-metric-item">
-                    <span class="humanize-metric-label">平均句长</span>
-                    <span class="humanize-metric-values">
-                      <span id="hm-avg-len-before">0</span>
-                      <span class="humanize-metric-arrow">→</span>
-                      <span id="hm-avg-len-after">0</span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-              <div class="humanize-action-row">
-                <button class="btn btn-ghost btn-sm" onclick="copyHumanizeResult()">复制结果</button>
-                <button class="btn btn-ghost btn-sm" onclick="applyHumanizeResult()">应用到编辑器</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Loading Overlay -->
-      <div id="wb-loading-overlay" style="display:none">
-        <div class="thinking-state">
-          <div class="thinking-spinner"></div>
-          <p id="wb-loading-text">AI 正在处理...</p>
-        </div>
-      </div>
     </div>
 
     <!-- Bid Section -->
@@ -407,6 +298,30 @@
     </div>
 
   <div class="toast-container" id="toast-container"></div>
+
+  <!-- Polish Popup -->
+  <div class="polish-popup polish-popup-hidden" id="polish-popup">
+    <div class="polish-popup-header">
+      <strong>AI 润色建议</strong>
+      <button onclick="closePolishPopup()">&times;</button>
+    </div>
+    <div class="polish-popup-body">
+      <div class="polish-diff" id="polish-diff"></div>
+    </div>
+    <div class="polish-popup-actions">
+      <button class="btn btn-ghost" onclick="closePolishPopup()">取消</button>
+      <button class="btn btn-primary" onclick="acceptPolish()">应用修改</button>
+    </div>
+  </div>
+
+  <!-- Loading Overlay -->
+  <div id="wb-loading-overlay" style="display:none">
+    <div class="thinking-state">
+      <div class="thinking-spinner"></div>
+      <p id="wb-loading-text">AI 正在处理...</p>
+    </div>
+  </div>
+
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>

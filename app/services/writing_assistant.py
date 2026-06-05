@@ -1,8 +1,7 @@
 import json
 import logging
-import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 import httpx
 
@@ -20,74 +19,6 @@ class WritingAssistant:
     def __init__(self):
         self.note_loader = NoteLoader()
         self.indexer = DocumentIndexer()
-
-    async def process(
-        self,
-        doc_type: str,
-        input_method: str,
-        content: str,
-        options: dict,
-    ) -> dict:
-        if not config.DEEPSEEK_API_KEY:
-            return {
-                "session_id": str(uuid.uuid4()),
-                "doc_type": doc_type,
-                "input_method": input_method,
-                "revised_text": content,
-                "changes": [],
-                "referenced_standards": [],
-                "fallback_message": "[AI 功能未配置，请在环境变量中设置 DEEPSEEK_API_KEY]",
-            }
-
-        try:
-            notes = self.note_loader.load_notes_for_options(doc_type, options)
-            query = self._build_standard_query(doc_type, options, notes)
-            standards = await self._retrieve_standards(query)
-
-            prompt = self._build_prompt(doc_type, input_method, content, notes, standards)
-            response_text = await self._call_llm(prompt)
-            result = self._parse_response(response_text, doc_type, input_method)
-
-            session_id = str(uuid.uuid4())
-            result["session_id"] = session_id
-            result["doc_type"] = doc_type
-            result["input_method"] = input_method
-            result["referenced_standards"] = result.get("referenced_standards", [])
-
-            if input_method == "paste":
-                changes = result.get("changes", [])
-                result["changes"] = [c for c in changes if c.get("type") != "format"]
-
-            self._save_session(session_id, result)
-            return result
-
-        except Exception as e:
-            logger.exception("Writing assistant processing failed")
-            return {
-                "session_id": str(uuid.uuid4()),
-                "doc_type": doc_type,
-                "input_method": input_method,
-                "revised_text": "[处理失败，请稍后重试]",
-                "changes": [],
-                "referenced_standards": [],
-                "error": str(e),
-            }
-
-    @staticmethod
-    def _build_standard_query(doc_type: str, options: dict, notes: dict) -> str:
-        parts = [doc_type, "公文"]
-        if options.get("check_format"):
-            parts.append("格式")
-        if options.get("check_language"):
-            parts.append("用语")
-        if options.get("check_errors"):
-            parts.append("常见错误")
-        # Clean the query: remove markdown chars that break FTS5
-        query = " ".join(parts)
-        import re
-        query = re.sub(r"[#*\[\]()|><~^]", " ", query)
-        query = re.sub(r"\s+", " ", query).strip()
-        return query
 
     async def _retrieve_standards(self, query: str) -> List[dict]:
         """Retrieve standard clauses with a 15s timeout to avoid blocking."""
@@ -112,83 +43,18 @@ class WritingAssistant:
                 filtered.append(r)
         return filtered
 
-    def _build_prompt(
-        self,
-        doc_type: str,
-        input_method: str,
-        content: str,
-        notes: dict,
-        standards: List[dict],
-    ) -> str:
-        if input_method == "paste":
-            route_instructions = (
-                "用户提供了无格式的公文草稿。请根据文种要求润色内容，"
-                "修正语言错误和逻辑问题。不需要指出'格式错误'（因为用户只是粘贴了纯文本）。"
-            )
-        else:
-            route_instructions = (
-                "用户上传了一份已有格式的公文。请全面检查格式问题、"
-                "语言错误和逻辑问题，并给出修改建议。"
-            )
-
-        sections = []
-        if notes.get("doc_type"):
-            sections.append(f"【文种写作要求】\n{notes['doc_type']}")
-        if notes.get("format"):
-            sections.append(f"【格式规范】\n{notes['format']}")
-        if notes.get("language"):
-            sections.append(f"【用语规范】\n{notes['language']}")
-        if notes.get("errors"):
-            sections.append(f"【常见错误参考】\n{notes['errors']}")
-
-        if standards:
-            std_texts = []
-            for s in standards:
-                clause = s.get("clause_number", "")
-                title = s.get("clause_title", "")
-                text = s.get("text", "")
-                std_texts.append(f"{s['doc_code']} {clause} {title}\n{text}")
-            sections.append(f"【相关国家标准条款】\n" + "\n---\n".join(std_texts))
-
-        notes_block = "\n\n".join(sections)
-
-        prompt = f"""你是一个党政机关公文写作专家。请根据以下知识对用户的公文进行处理。
-
-{notes_block}
-
----
-用户输入方式：{input_method}
-公文类型：{doc_type}
-
-{route_instructions}
-
-用户公文：
-{content}
-
-请输出 JSON，格式如下：
-{{
-  "revised_text": "修改后的完整公文文本",
-  "changes": [
-    {{
-      "type": "format|language|logic|content",
-      "original": "原文片段",
-      "suggestion": "修改建议",
-      "reason": "修改原因"
-    }}
-  ],
-  "referenced_standards": [
-    {{
-      "doc_code": "标准编号",
-      "clause_number": "条款号",
-      "clause_title": "条款标题",
-      "text": "条款内容"
-    }}
-  ]
-}}
-"""
-        return prompt
-
-    async def _call_llm(self, prompt: str) -> str:
+    async def _call_llm(self, prompt: str, response_json: bool = False) -> str:
+        body = {
+            "model": config.DEEPSEEK_MODEL,
+            "messages": [
+                {"role": "system", "content": "你是一个党政机关公文写作专家。"},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.3,
+            "max_tokens": 8192,
+        }
+        if response_json:
+            body["response_format"] = {"type": "json_object"}
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"{config.DEEPSEEK_BASE_URL}/chat/completions",
@@ -196,16 +62,7 @@ class WritingAssistant:
                     "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": config.DEEPSEEK_MODEL,
-                    "messages": [
-                        {"role": "system", "content": "你是一个党政机关公文写作专家。"},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 8192,
-                    "response_format": {"type": "json_object"},
-                },
+                json=body,
             )
             if response.status_code != 200:
                 error_body = response.text
@@ -214,46 +71,6 @@ class WritingAssistant:
                 )
             data = response.json()
             return data["choices"][0]["message"]["content"] or ""
-
-    @staticmethod
-    def _parse_response(response_text: str, doc_type: str, input_method: str) -> dict:
-        try:
-            parsed = json.loads(response_text)
-        except json.JSONDecodeError as e:
-            logger.warning("Failed to parse LLM response as JSON: %s", e)
-            return {
-                "revised_text": "",
-                "changes": [],
-                "referenced_standards": [],
-                "parse_error": str(e),
-            }
-
-        result = {
-            "revised_text": parsed.get("revised_text", ""),
-            "changes": [],
-            "referenced_standards": [],
-        }
-
-        for change in parsed.get("changes", []):
-            if not isinstance(change, dict):
-                continue
-            if all(k in change for k in ("type", "original", "suggestion", "reason")):
-                result["changes"].append(change)
-
-        for std in parsed.get("referenced_standards", []):
-            if not isinstance(std, dict):
-                continue
-            if all(k in std for k in ("doc_code", "clause_number", "clause_title", "text")):
-                result["referenced_standards"].append(std)
-
-        return result
-
-    def _save_session(self, session_id: str, result: dict) -> None:
-        path = SESSIONS_DIR / f"{session_id}.json"
-        try:
-            path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            logger.exception("Failed to save session %s", session_id)
 
     @staticmethod
     def load_session(session_id: str) -> Optional[dict]:
@@ -268,108 +85,6 @@ class WritingAssistant:
 
     # ── Writing Workbench methods ──
 
-    async def generate_outline(
-        self,
-        doc_type: str,
-        title: str,
-        issuing_office: Optional[str],
-        recipient: Optional[str],
-        cc: Optional[str],
-        date: Optional[str],
-        attachment: Optional[str],
-        outline: List[str],
-    ) -> dict:
-        if not config.DEEPSEEK_API_KEY:
-            return {"outline": outline, "suggestions": [], "fallback_message": "[AI 功能未配置]"}
-
-        try:
-            notes = self.note_loader.load_doc_type_section(doc_type)
-
-            query = f"{doc_type} {title} {' '.join(outline)}"
-            policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
-            fanwen = await self._retrieve_by_type(query, "范文", top_k=2)
-            standards = await self._retrieve_standards(query)
-
-            prompt = self._build_outline_prompt(
-                doc_type, title, issuing_office, recipient, cc, date, attachment,
-                outline, notes, policies, fanwen, standards,
-            )
-            response_text = await self._call_llm(prompt)
-            result = self._parse_outline_response(response_text, outline)
-            return result
-        except Exception as e:
-            logger.exception("Outline generation failed")
-            return {"outline": outline, "suggestions": [], "error": str(e)}
-
-    @staticmethod
-    def _build_outline_prompt(
-        doc_type: str, title: str, issuing_office: Optional[str], recipient: Optional[str],
-        cc: Optional[str], date: Optional[str], attachment: Optional[str],
-        outline: List[str], notes: str, policies: List[dict], fanwen: List[dict], standards: List[dict],
-    ) -> str:
-        sections = []
-        if notes:
-            sections.append(f"【文种写作要求】\n{notes}")
-        if policies:
-            pol_texts = [f"{p.get('doc_code', '')}\n{p.get('text', '')}" for p in policies]
-            sections.append(f"【相关政策参考】\n" + "\n---\n".join(pol_texts))
-        if fanwen:
-            fw_texts = [f.get('text', '')[:300] for f in fanwen]
-            sections.append(f"【同类范文参考】\n" + "\n---\n".join(fw_texts))
-        if standards:
-            std_texts = [f"{s['doc_code']} {s.get('clause_number', '')}\n{s.get('text', '')}" for s in standards[:3]]
-            sections.append(f"【相关国家标准】\n" + "\n---\n".join(std_texts))
-
-        notes_block = "\n\n".join(sections)
-
-        user_info = []
-        if issuing_office: user_info.append(f"发文单位：{issuing_office}")
-        if recipient: user_info.append(f"主送机关：{recipient}")
-        if cc: user_info.append(f"抄送机关：{cc}")
-        if date: user_info.append(f"日期：{date}")
-        if attachment: user_info.append(f"附件说明：{attachment}")
-        user_info_str = "\n".join(user_info)
-
-        outline_str = "\n".join(f"- {p}" for p in outline)
-
-        prompt = f"""你是一个党政机关公文写作专家。请根据以下信息优化公文提纲。
-
-{notes_block}
-
----
-文种：{doc_type}
-标题：{title}
-{user_info_str}
-
-用户初步提纲：
-{outline_str}
-
-请输出 JSON，格式如下：
-{{
-  "outline": ["优化后的提纲条目1", "优化后的提纲条目2", ...],
-  "suggestions": ["写作要点提示1", "写作要点提示2", ...]
-}}
-
-要求：
-1. 保持提纲条目数量与用户输入大致相同
-2. 每条提纲包含写作要点提示
-3. 确保逻辑层次合理
-4. 结合政策文件和标准要求补充必要内容
-"""
-        return prompt
-
-    @staticmethod
-    def _parse_outline_response(response_text: str, original_outline: List[str]) -> dict:
-        try:
-            parsed = json.loads(response_text)
-            return {
-                "outline": parsed.get("outline", original_outline),
-                "suggestions": parsed.get("suggestions", []),
-            }
-        except json.JSONDecodeError:
-            logger.warning("Failed to parse outline response as JSON")
-            return {"outline": original_outline, "suggestions": []}
-
     async def generate_draft(
         self,
         doc_type: str,
@@ -380,6 +95,8 @@ class WritingAssistant:
         date: Optional[str],
         attachment: Optional[str],
         outline: List[str],
+        word_count: int = 1500,
+        style_preset: Optional[str] = None,
     ) -> dict:
         if not config.DEEPSEEK_API_KEY:
             return {"final_text": "", "error": "[AI 功能未配置]"}
@@ -390,15 +107,39 @@ class WritingAssistant:
             policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
             standards = await self._retrieve_standards(query)
 
+            style_block = ""
+            if style_preset:
+                try:
+                    from app.services.prompts.style_presets import get_preset
+                    style = get_preset(style_preset)
+                    style_block = "\n" + style.to_style_instruction() + "\n"
+                except Exception:
+                    pass
+
+            # Short document: one-shot generation (avoids context fragmentation)
+            if word_count <= 3000 and len(outline) <= 8:
+                full_prompt = self.build_full_draft_prompt(
+                    doc_type, title, issuing_office, recipient, cc, date, attachment,
+                    outline, word_count, style_preset,
+                )
+                full_text = await self._call_llm(full_prompt)
+                full_text = strip_meta_commentary(full_text)
+                try:
+                    polished = await self._polish_full_text(full_text, doc_type)
+                except Exception:
+                    polished = full_text
+                return {"final_text": polished}
+
+            # Long document: section-by-section
             sections_text = []
             for i, section in enumerate(outline):
                 try:
                     section_prompt = self._build_section_prompt(
                         doc_type, title, issuing_office, recipient, cc, date, attachment,
-                        outline, i, notes, policies, standards,
+                        outline, i, notes, policies, standards, word_count, style_block,
                     )
                     section_text = await self._call_llm_section(section_prompt)
-                    sections_text.append(section_text)
+                    sections_text.append(strip_meta_commentary(section_text))
                 except Exception as e:
                     logger.warning("Section %d generation failed: %s", i, e)
                     sections_text.append(f"（第{i + 1}节生成失败，请重试）")
@@ -419,13 +160,14 @@ class WritingAssistant:
         doc_type: str, title: str, issuing_office: Optional[str], recipient: Optional[str],
         cc: Optional[str], date: Optional[str], attachment: Optional[str],
         outline: List[str], section_index: int, notes: dict, policies: List[dict], standards: List[dict],
+        word_count: int = 1500, style_block: str = "",
     ) -> str:
         section = outline[section_index]
 
         notes_text = ""
         if notes:
             note_parts = []
-            for key, label in [("doc_type", "文种要求"), ("format", "格式规范"), ("language", "用语规范"), ("errors", "常见错误")]:
+            for key, label in [("doc_type", "文种要求"), ("format", "格式规范"), ("language", "用语规范"), ("errors", "常见错误"), ("fanwen_style", "范文写作技巧")]:
                 if notes.get(key):
                     note_parts.append(f"【{label}】\n{notes[key]}")
             if note_parts:
@@ -441,6 +183,7 @@ class WritingAssistant:
             refs = [f"- {s['doc_code']} {s.get('clause_number', '')}: {s.get('text', '')[:200]}" for s in standards[:3]]
             std_refs = "相关标准条款：\n" + "\n".join(refs)
 
+        per_section = max(200, word_count // max(len(outline), 1))
         return f"""你是一个党政机关公文写作专家。请根据以下信息撰写公文的一部分。
 
 文种：{doc_type}
@@ -451,11 +194,82 @@ class WritingAssistant:
 {notes_text}
 {pol_refs}
 {std_refs}
+	{style_block}
 
+字数要求：本节约{per_section}字。
 请只撰写当前章节的内容，不要写入其他章节。
 使用正式的公文语言，符合{doc_type}的文种要求。
 直接输出正文内容，不要加章节标题之外的格式标记。
+如果是汇报稿，请按"引言→逐项汇报→结语"的结构，不要套用工作总结格式。
 """
+
+    def build_full_draft_prompt(
+        self,
+        doc_type: str,
+        title: str,
+        issuing_office: Optional[str],
+        recipient: Optional[str],
+        cc: Optional[str],
+        date: Optional[str],
+        attachment: Optional[str],
+        outline: List[str],
+        word_count: int = 1500,
+        style_preset: Optional[str] = None,
+    ) -> str:
+        """Build a single prompt for full draft generation (used for streaming)."""
+        notes = self.note_loader.load_notes_for_options(doc_type, {"check_format": True, "check_language": True, "check_errors": True})
+        query = f"{doc_type} {title}"
+        standards = self.indexer.search_chunks(query, top_k=5)
+
+        notes_text = ""
+        if notes:
+            note_parts = []
+            for key, label in [("doc_type", "文种要求"), ("format", "格式规范"), ("language", "用语规范"), ("errors", "常见错误"), ("fanwen_style", "范文写作技巧")]:
+                if notes.get(key):
+                    note_parts.append(f"【{label}】\n{notes[key]}")
+            if note_parts:
+                notes_text = "\n\n".join(note_parts)
+
+        std_refs = ""
+        if standards:
+            refs = [f"- {s.get('doc_code', '')} {s.get('clause_number', '')}: {s.get('text', '')[:200]}" for s in standards[:3]]
+            std_refs = "相关标准条款：\n" + "\n".join(refs)
+
+        outline_text = "\n".join(f"{i+1}. {s}" for i, s in enumerate(outline))
+
+        info_parts = [f"文种：{doc_type}", f"标题：{title}"]
+        if issuing_office: info_parts.append(f"发文单位：{issuing_office}")
+        if recipient: info_parts.append(f"主送机关：{recipient}")
+        if cc: info_parts.append(f"抄送机关：{cc}")
+        if date: info_parts.append(f"日期：{date}")
+        if attachment: info_parts.append(f"附件说明：{attachment}")
+
+        per_section = max(200, word_count // max(len(outline), 1))
+
+        style_block = ""
+        if style_preset:
+            try:
+                from app.services.prompts.style_presets import get_preset
+                style = get_preset(style_preset)
+                style_block = "\n" + style.to_style_instruction() + "\n"
+            except Exception:
+                pass
+
+        return f"""你是一个优秀的公文写作助手。请根据以下信息撰写完整公文。
+
+{chr(10).join(info_parts)}
+
+【完整提纲】
+{outline_text}
+
+{notes_text}
+{std_refs}
+{style_block}
+字数要求：全文共约{word_count}字，每章节约{per_section}字。
+请按提纲逐条撰写完整内容，使用正式的公文语言，符合{doc_type}的文种要求。
+直接输出正文，使用Markdown格式，各级标题用##表示。
+如果是汇报稿，请按"引言→逐项汇报→结语"的结构撰写，不要套用工作总结格式。
+重要：直接输出正文，不要以"好的""下面""我来"等开头，不要加任何说明性文字。"""
 
     async def _call_llm_section(self, prompt: str) -> str:
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -513,34 +327,53 @@ class WritingAssistant:
 
     # ── Guided chat methods ──
 
-    CHAT_SYSTEM_PROMPT = """你是党政机关公文写作引导助手。通过对话帮助用户明确写作需求。
+    CHAT_SYSTEM_PROMPT = """你是一个写作引导助手。通过对话帮助用户明确写作需求，然后直接进入提纲生成。
 
-【收集目标】（按优先级）：
-P0-必收: 文种、主题
-P1-重要: 写作目的、核心内容要点
-P2-条件: 发文单位、主送机关、抄送机关、日期、附件说明（仅正式公文）
-P3-可选: 语气风格、字数要求、特殊注意事项
+你的工作方式：
+- 用户找你写材料，你需要通过对话了解清楚需求
+- 你一次只问一个问题，等用户回答后再问下一个
+- 用户把需求说清楚后，**立即标记 is_ready=true**，不要反复确认
 
-【当前已收集】：
+【判断公文类型】：
+- 正式公文（通知/请示/函/纪要/通报/批复/意见）：需要收集发文单位、主送机关等格式信息
+- 一般写作（汇报稿/工作总结/方案/计划/讲话稿/汇报材料等）：**不需要**格式信息，只收主题和要点即可
+- 如果用户说"报告"，根据上下文判断：说"写报告"可能指正式公文，说"汇报稿/汇报材料/向上级汇报"是一般写作
+
+【已收集的信息】：
 {collected_info}
 
-【回复规则】：
-1. 每次只问一个问题，语言自然口语化
-2. 不要罗列清单式提问
-3. 用户回答丰富时主动推进到下一个问题
-4. 信息足够生成提纲时 is_ready 设为 true
-5. 不要在回复中暴露 JSON 结构，只输出自然语言
+【需要收集的内容】：
+- P0-必收：文种、主题
+- P1-重要：核心内容要点（用户提到了哪些具体事项）
+- P2-补充（仅正式公文）：发文单位、主送机关、抄送机关、日期、附件说明
+- P3-可选：字数要求、特殊注意事项
+
+【最关键规则：够了就停】：
+- 一旦 doc_type + topic + key_points 都有了（用户已经说清楚写什么），**立即设 is_ready=true**
+- 不要追问"还有要补充的吗"——直接推进到提纲生成
+- 对于一般写作（汇报稿/方案等），P2字段不需要收集
+
+【从用户消息中提取信息】：
+- 用户每句话都要提取能识别的信息填入 collected_info
+- key_points 是最重要的字段：用户用"一是二是三是"列举的，必须逐条提取
+- 宁可多填不要留空
+
+collected_info 结构：
+- doc_type（文种）
+- topic（主题）
+- key_points（列表，逐条填写）
+- purpose（写作目的）
+- issuing_office/recipient/cc/date/attachment（仅正式公文）
+- word_count（字数）
+- notes（注意事项）
 
 【输出格式】（严格 JSON）：
 {{
-  "reply": "给用户的自然语言回复",
-  "collected_info": {{更新后的结构化信息}},
+  "reply": "给用户的自然语言回复，简短自然",
+  "collected_info": {{填好的结构化信息}},
   "is_ready": false,
   "missing_critical": []
-}}
-
-正式公文文种包括：通知、报告、请示、函、纪要、通报、批复、意见。
-其他如工作总结、工作方案、计划等不属于正式公文，不需要收集发文单位等格式信息。"""
+}}"""
 
     def _build_chat_prompt(self, collected_info: dict, messages: List[dict]) -> str:
         info_str = json.dumps(collected_info, ensure_ascii=False, indent=2) if collected_info else "{}"
@@ -556,60 +389,86 @@ P3-可选: 语气风格、字数要求、特殊注意事项
             }
 
         system_prompt = self._build_chat_prompt(collected_info, messages)
-        api_messages = [{"role": "system", "content": system_prompt}]
-        for msg in messages:
-            api_messages.append({"role": msg["role"], "content": msg["content"]})
 
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    f"{config.DEEPSEEK_BASE_URL}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": config.DEEPSEEK_MODEL,
-                        "messages": api_messages,
-                        "temperature": 0.5,
-                        "max_tokens": 2048,
-                        "response_format": {"type": "json_object"},
-                    },
-                )
-            if response.status_code != 200:
-                logger.warning("Chat API returned %s: %s", response.status_code, response.text[:500])
+        # Retry once on transient API failure (empty content, JSON parse error)
+        for attempt in range(2):
+            try:
+                api_messages = [{"role": "system", "content": system_prompt}]
+                for msg in messages:
+                    api_messages.append({"role": msg["role"], "content": msg["content"]})
+
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    response = await client.post(
+                        f"{config.DEEPSEEK_BASE_URL}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {config.DEEPSEEK_API_KEY}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": config.DEEPSEEK_MODEL,
+                            "messages": api_messages,
+                            "temperature": 0.5,
+                            "max_tokens": 4096,
+                            "response_format": {"type": "json_object"},
+                        },
+                    )
+                if response.status_code != 200:
+                    logger.warning("Chat API returned %s: %s", response.status_code, response.text[:500])
+                    if attempt == 0:
+                        continue
+                    return {
+                        "reply": "服务暂时不可用，请稍后重试。",
+                        "collected_info": collected_info,
+                        "is_ready": False,
+                        "missing_critical": [],
+                    }
+
+                data = response.json()
+                raw_content = data["choices"][0]["message"]["content"] or ""
+                raw_content = raw_content.strip()
+                if not raw_content:
+                    logger.warning("Chat API returned empty content (attempt %d)", attempt)
+                    if attempt == 0:
+                        continue
+                    break
+
+                parsed = json.loads(raw_content)
                 return {
-                    "reply": "服务暂时不可用，请稍后重试。",
-                    "collected_info": collected_info,
-                    "is_ready": False,
-                    "missing_critical": [],
+                    "reply": parsed.get("reply", "请继续描述您的需求。"),
+                    "collected_info": parsed.get("collected_info", collected_info),
+                    "is_ready": parsed.get("is_ready", False),
+                    "missing_critical": parsed.get("missing_critical", []),
                 }
+            except (json.JSONDecodeError, KeyError, IndexError):
+                logger.warning("Chat API bad response (attempt %d): raw=%s", attempt, raw_content[:300] if 'raw_content' in dir() else "unknown")
+                if attempt == 0:
+                    continue
+                break
+            except Exception:
+                if attempt == 0:
+                    continue
+                logger.exception("Chat and collect failed after retry")
 
-            data = response.json()
-            content = data["choices"][0]["message"]["content"] or "{}"
-            parsed = json.loads(content)
-            return {
-                "reply": parsed.get("reply", "请继续描述您的需求。"),
-                "collected_info": parsed.get("collected_info", collected_info),
-                "is_ready": parsed.get("is_ready", False),
-                "missing_critical": parsed.get("missing_critical", []),
-            }
-        except json.JSONDecodeError:
-            logger.warning("Failed to parse chat response as JSON")
-            return {
-                "reply": "明白了，请继续。",
-                "collected_info": collected_info,
-                "is_ready": False,
-                "missing_critical": [],
-            }
-        except Exception:
-            logger.exception("Chat and collect failed")
-            return {
-                "reply": "处理出错，请重试。",
-                "collected_info": collected_info,
-                "is_ready": False,
-                "missing_critical": [],
-            }
+        # Fallback — all attempts failed
+        user_msgs = [m["content"] for m in messages if m["role"] == "user"]
+        has_doc_type = bool(collected_info.get("doc_type"))
+        has_topic = bool(collected_info.get("topic"))
+
+        if has_doc_type and has_topic:
+            hint = "我再整理一下已有信息，您看还有什么需要补充的吗？"
+        elif has_doc_type and not has_topic:
+            hint = "您已经提到了文种，能说说这份材料具体是关于什么主题的吗？"
+        elif not has_doc_type and user_msgs:
+            hint = "根据您说的，我理解您想写一份材料。方便明确一下文种吗？比如是通知、报告、请示还是其他？"
+        else:
+            hint = "方便告诉我您想写什么类型的材料吗？比如通知、报告、请示等。"
+
+        return {
+            "reply": f"抱歉，我重新理解一下。{hint}",
+            "collected_info": collected_info,
+            "is_ready": False,
+            "missing_critical": [] if has_doc_type else ["doc_type"],
+        }
 
     async def polish_text(self, text: str, scope: str = "selection") -> dict:
         if not config.DEEPSEEK_API_KEY:
@@ -662,27 +521,6 @@ P3-可选: 语气风格、字数要求、特殊注意事项
         try:
             doc_type = collected_info.get("doc_type", "")
             topic = collected_info.get("topic", "")
-            notes = self.note_loader.load_doc_type_section(doc_type) if doc_type else ""
-
-            query = f"{doc_type} {topic}"
-            policies = await self._retrieve_by_type(query, "政策文件", top_k=3)
-            fanwen = await self._retrieve_by_type(query, "范文", top_k=2)
-            standards = await self._retrieve_standards(query)
-
-            sections = []
-            if notes:
-                sections.append(f"【文种写作要求】\n{notes}")
-            if policies:
-                pol_texts = [f"{p.get('doc_code', '')}\n{p.get('text', '')}" for p in policies]
-                sections.append(f"【相关政策参考】\n" + "\n---\n".join(pol_texts))
-            if fanwen:
-                fw_texts = [f.get('text', '')[:300] for f in fanwen]
-                sections.append(f"【同类范文参考】\n" + "\n---\n".join(fw_texts))
-            if standards:
-                std_texts = [f"{s['doc_code']} {s.get('clause_number', '')}\n{s.get('text', '')}" for s in standards[:3]]
-                sections.append(f"【相关国家标准】\n" + "\n---\n".join(std_texts))
-
-            notes_block = "\n\n".join(sections)
 
             info_lines = []
             for key, label in [
@@ -700,11 +538,9 @@ P3-可选: 语气风格、字数要求、特殊注意事项
                         info_lines.append(f"{label}：{val}")
             info_str = "\n".join(info_lines)
 
-            prompt = f"""你是一个党政机关公文写作专家。请根据以下信息生成公文提纲。
+            prompt = f"""你是一个优秀的写作助手。请根据用户需求生成提纲。
 
-{notes_block}
-
----
+## 用户需求（严格以此为准）
 {info_str}
 
 请输出 JSON，格式如下：
@@ -713,13 +549,15 @@ P3-可选: 语气风格、字数要求、特殊注意事项
   "suggestions": ["写作要点提示1", "写作要点提示2", ...]
 }}
 
-要求：
-1. 提纲条目数量适中（4-8条）
-2. 逻辑层次清晰
-3. 结合政策文件和标准要求补充必要内容
+【关键规则 - 必须遵守】：
+1. **只从 key_points 提取正文条目**：key_points 有3条，提纲正文就写3条 + 开头结尾，不要多写
+2. **禁止套用工作总结模板**：不能出现"重点工作开展情况""存在的问题与不足""下一步工作思路"这类条目
+3. **提纲要具体**：用 key_points 的原话作为提纲条目，不要抽象概括
+4. **结构示例**：开头(交代背景) → 逐项汇报(key_points 每项一条) → 结尾(结语)
+5. **key_points 为空时**：提纲只写开头+结尾，不要自行添加中间内容
 """
 
-            response_text = await self._call_llm(prompt)
+            response_text = await self._call_llm(prompt, response_json=True)
             parsed = json.loads(response_text)
             return {
                 "outline": parsed.get("outline", []),

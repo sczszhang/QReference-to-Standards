@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Query
 from fastapi.responses import Response
 from pathlib import Path
 from sqlalchemy import text
@@ -13,6 +13,9 @@ from app.config import UPLOAD_DIR, PAGE_IMAGES_DIR
 from app.database import get_connection
 from app.routers.dependencies import get_current_user, optional_user, require_admin
 from app.schemas.schemas import DocumentResponse, DocumentListResponse
+from app.services.chunker import DocumentChunker, TextChunker
+from app.services.document_indexer import DocumentIndexer
+from app.services.ocr_pipeline import normalize_code
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -52,8 +55,315 @@ def _doc_from_row(row):
         pages_md=getattr(row, "pages_md", None),
         pages_reviewed=getattr(row, "pages_reviewed", 0),
         doc_type=getattr(row, "doc_type", "规范"),
+        clause_count=getattr(row, "clause_count", 0),
+        chunk_count=getattr(row, "chunk_count", 0),
+        qmd_status=getattr(row, "qmd_status", None),
     )
 
+
+def _extract_keywords(clause_title: str, content: str, max_keywords: int = 5) -> list:
+    """Extract simple keywords from title and content."""
+    try:
+        import jieba
+    except ImportError:
+        return []
+    text = (clause_title + " " + content[:200]).strip()
+    words = [w for w in jieba.cut(text) if len(w.strip()) > 1]
+    seen = set()
+    result = []
+    for w in words:
+        if w not in seen and len(result) < max_keywords:
+            seen.add(w)
+            result.append(w)
+    return result
+
+
+def _build_vectors(doc_id: int):
+    """Build vector embeddings for all clauses of a document."""
+    conn = get_connection()
+    try:
+        clause_rows = conn.execute(
+            text("SELECT id, content FROM clauses WHERE doc_id = :doc_id"),
+            {"doc_id": doc_id}
+        ).fetchall()
+        new_ids = [r.id for r in clause_rows]
+        new_contents = [r.content for r in clause_rows]
+        if new_ids:
+            from app.services.vector_service import embed_texts
+            embeddings = embed_texts(new_contents)
+            conn.execute(
+                text("INSERT INTO vss_clauses (clause_id, embedding) VALUES (:clause_id, :embedding)"),
+                [{"clause_id": cid, "embedding": json.dumps(emb)}
+                 for cid, emb in zip(new_ids, embeddings)]
+            )
+            conn.commit()
+            logger.info("Document %d: inserted %d vectors", doc_id, len(new_ids))
+    except Exception as vec_err:
+        logger.error("Failed to build vectors for doc %d: %s", doc_id, vec_err)
+    finally:
+        conn.close()
+
+
+def _structure_by_headings(doc_id: int):
+    """Structure document by Markdown headings. No LLM involved."""
+    from app.services.clause_splitter import split_by_headings
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT title, content_md FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row or not row.content_md:
+            raise ValueError("Document not found or no content")
+
+        content_md = row.content_md
+        segments = split_by_headings(content_md)
+
+        # Clean up old data
+        clause_ids = [r.id for r in conn.execute(
+            text("SELECT id FROM clauses WHERE doc_id = :id"), {"id": doc_id}
+        ).fetchall()]
+        if clause_ids:
+            placeholders = ", ".join(f":id_{i}" for i in range(len(clause_ids)))
+            conn.execute(
+                text(f"DELETE FROM vss_clauses WHERE clause_id IN ({placeholders})"),
+                {f"id_{i}": cid for i, cid in enumerate(clause_ids)}
+            )
+        conn.execute(text("DELETE FROM clauses WHERE doc_id = :id"), {"id": doc_id})
+        conn.commit()
+
+        inserted = 0
+        for seg in segments:
+            clause_number = seg.get("clause_number") or ""
+            clause_title = seg.get("clause_title") or seg.get("title") or ""
+            content = seg.get("content", "")
+            if not content.strip():
+                continue
+
+            heading_text = seg.get("title", "")
+            md_offset = 0
+            if heading_text:
+                idx = content_md.find(heading_text)
+                if idx >= 0:
+                    md_offset = idx
+
+            keywords = _extract_keywords(clause_title, content)
+            page_number = seg.get("page_number") or 1
+            chapter_title = seg.get("chapter_title") or ""
+
+            conn.execute(
+                text("""INSERT INTO clauses
+                    (doc_id, clause_number, clause_title, content, clause_type,
+                     page_number, keywords, chapter_title, md_offset, md_length, is_corrected)
+                    VALUES (:doc_id, :clause_number, :clause_title, :content,
+                            :clause_type, :page_number, :keywords,
+                            :chapter_title, :md_offset, :md_length, 0)"""),
+                {
+                    "doc_id": doc_id,
+                    "clause_number": clause_number,
+                    "clause_title": clause_title,
+                    "content": content,
+                    "clause_type": "normal",
+                    "page_number": page_number,
+                    "keywords": json.dumps(keywords, ensure_ascii=False),
+                    "chapter_title": chapter_title,
+                    "md_offset": md_offset,
+                    "md_length": len(content),
+                }
+            )
+            inserted += 1
+
+        conn.execute(
+            text("UPDATE documents SET md_status = 'done' WHERE id = :id"),
+            {"id": doc_id}
+        )
+        conn.commit()
+        logger.info("Document %d: structured %d clauses by headings", doc_id, inserted)
+    finally:
+        conn.close()
+
+    if inserted > 0:
+        _build_vectors(doc_id)
+    elif content_md.strip():
+        _fallback_single_clause(doc_id)
+
+    return {"message": f"Structured {inserted} clauses", "total": inserted}
+
+
+def _fallback_single_clause(doc_id: int):
+    """Insert the entire document content as a single clause."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT title, content_md FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row or not row.content_md:
+            logger.warning("Document %d: no content_md for fallback", doc_id)
+            conn.execute(text("UPDATE documents SET md_status = 'failed' WHERE id = :id"), {"id": doc_id})
+            conn.commit()
+            return
+
+        content = row.content_md.strip()
+        title = row.title or ""
+        conn.execute(
+            text("""INSERT INTO clauses
+                (doc_id, clause_number, clause_title, content, clause_type,
+                 page_number, keywords, chapter_title, md_offset, md_length, is_corrected)
+                VALUES (:doc_id, :clause_number, :clause_title, :content,
+                        :clause_type, :page_number, :keywords,
+                        :chapter_title, :md_offset, :md_length, 0)"""),
+            {
+                "doc_id": doc_id,
+                "clause_number": "1",
+                "clause_title": title,
+                "content": content,
+                "clause_type": "normal",
+                "page_number": 1,
+                "keywords": json.dumps(_extract_keywords(title, content), ensure_ascii=False),
+                "chapter_title": "0",
+                "md_offset": 0,
+                "md_length": len(content),
+            }
+        )
+        conn.execute(text("UPDATE documents SET md_status = 'done' WHERE id = :id"), {"id": doc_id})
+        conn.commit()
+        logger.info("Document %d: inserted single fallback clause", doc_id)
+
+        _build_vectors(doc_id)
+    finally:
+        conn.close()
+
+
+def _auto_structure(doc_id: int):
+    """Auto-structure a document using heading-based splitting. No LLM."""
+    conn = get_connection()
+    try:
+        conn.execute(text("UPDATE documents SET md_status = 'structuring' WHERE id = :id"), {"id": doc_id})
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        _structure_by_headings(doc_id)
+    except Exception:
+        logger.exception("Document %d: heading-based structuring failed, falling back", doc_id)
+        _fallback_single_clause(doc_id)
+
+    # Automatically create chunks and index to QMD for RAG retrieval
+    _rebuild_chunks_qmd(doc_id)
+
+
+def _rebuild_chunks_qmd(doc_id: int):
+    """Create chunks from clauses and index them into QMD."""
+    conn = get_connection()
+    try:
+        doc_row = conn.execute(
+            text("SELECT code, code_normalized, doc_type FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not doc_row:
+            logger.warning("Doc %d not found, skipping chunk rebuild", doc_id)
+            return
+
+        clause_rows = conn.execute(
+            text("""SELECT id, clause_number, clause_title, content, content_text,
+                           page_number, chapter_title
+                    FROM clauses WHERE doc_id = :doc_id"""),
+            {"doc_id": doc_id}
+        ).fetchall()
+        if not clause_rows:
+            logger.info("Doc %d: no clauses, skipping chunk rebuild", doc_id)
+            return
+
+        doc_code = doc_row.code_normalized or normalize_code(doc_row.code or f"DOC-{doc_id}")
+        doc_type = doc_row.doc_type or "规范"
+
+        conn.execute(text("UPDATE documents SET qmd_status = 'indexing' WHERE id = :id"), {"id": doc_id})
+        conn.commit()
+
+        # Convert clauses to segments
+        segments = []
+        for r in clause_rows:
+            cn = r.clause_number or ""
+            parts = cn.split(".") if cn else []
+            ct = "0" if len(parts) <= 1 else ".".join(parts[:-1])
+            content = r.content_text or r.content or ""
+            segments.append({
+                "clause_number": cn,
+                "clause_title": r.clause_title or "",
+                "title": f"{cn} {r.clause_title or ''}".strip(),
+                "content": content,
+                "page_number": r.page_number or 0,
+                "section_path": ct,
+                "chapter_title": ct,
+            })
+
+        # Chunk
+        chunker = DocumentChunker(TextChunker(chunk_size=400, chunk_overlap=100))
+        chunks = chunker.chunk_document(segments, doc_id, doc_code)
+        if not chunks:
+            logger.info("Doc %d: chunker produced no chunks", doc_id)
+            return
+
+        # Delete old chunks and QMD entries
+        conn.execute(text("DELETE FROM chunks WHERE doc_id = :id"), {"id": doc_id})
+        conn.commit()
+
+        try:
+            indexer = DocumentIndexer()
+            indexer.remove_document_chunks(doc_code)
+        except Exception as e:
+            logger.warning("Doc %d: failed to remove old QMD chunks: %s", doc_id, e)
+
+        # Insert chunks
+        clause_id_map = {r.clause_number: r.id for r in clause_rows}
+        for chunk in chunks:
+            clause_number = chunk.get("clause_number") or ""
+            cid = clause_id_map.get(clause_number)
+            conn.execute(
+                text("""INSERT INTO chunks
+                    (chunk_id, clause_id, doc_id, chunk_index, total_chunks, text, metadata_json)
+                    VALUES (:chunk_id, :clause_id, :doc_id, :chunk_index, :total_chunks, :text, :metadata)"""),
+                {
+                    "chunk_id": chunk["chunk_id"],
+                    "clause_id": cid,
+                    "doc_id": doc_id,
+                    "chunk_index": chunk["chunk_index"],
+                    "total_chunks": chunk["total_chunks"],
+                    "text": chunk["text"],
+                    "metadata": json.dumps({
+                        "clause_number": chunk["clause_number"],
+                        "clause_title": chunk["clause_title"],
+                        "section_path": chunk["section_path"],
+                        "chapter_title": chunk["chapter_title"],
+                        "page_number": chunk["page_number"],
+                        "prev_chunk_id": chunk.get("prev_chunk_id"),
+                        "next_chunk_id": chunk.get("next_chunk_id"),
+                    }, ensure_ascii=False),
+                }
+            )
+        conn.commit()
+
+        # QMD index
+        try:
+            indexer.index_chunks(chunks, doc_code, doc_type)
+            conn.execute(text("UPDATE documents SET qmd_status = 'done' WHERE id = :id"), {"id": doc_id})
+            conn.commit()
+            logger.info("Doc %d (%s): %d clauses -> %d chunks, QMD indexed",
+                        doc_id, doc_code, len(segments), len(chunks))
+        except Exception as e:
+            conn.execute(text("UPDATE documents SET qmd_status = 'failed' WHERE id = :id"), {"id": doc_id})
+            conn.commit()
+            logger.error("Doc %d: QMD index failed: %s", doc_id, e)
+
+    except Exception:
+        conn.execute(text("UPDATE documents SET qmd_status = 'failed' WHERE id = :id"), {"id": doc_id})
+        conn.commit()
+        logger.exception("Doc %d: chunk rebuild failed", doc_id)
+    finally:
+        conn.close()
 
 
 def _save_figures_from_glm_ocr(doc_id: int, ocr_results: list[dict]) -> list[list[int]]:
@@ -148,7 +458,20 @@ def _replace_figure_refs(pages_md_list: list[str], figure_ids_by_page: list[list
 
 def process_document(doc_id: int, file_path: str):
     """Phase 1: PDF → GLM-OCR → Markdown → save content_md.
-    Clause structuring (Phase 2) happens when admin triggers POST /{doc_id}/structure."""
+    Non-PDF → direct text extraction → save content_md.
+    For non-standards (e.g. 范文): auto-structuring after text extraction (skip review).
+    For 规范: Clause structuring (Phase 2) happens when admin triggers POST /{doc_id}/structure."""
+    # Determine doc_type
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT doc_type FROM documents WHERE id = :id"), {"id": doc_id}
+        ).fetchone()
+        doc_type = row.doc_type if row else "规范"
+    finally:
+        conn.close()
+
+    is_standard = doc_type == "规范"
     _set_status(doc_id, "processing")
 
     # Clean up previous run data
@@ -173,7 +496,58 @@ def process_document(doc_id: int, file_path: str):
     if fig_cleanup_dir.exists():
         shutil.rmtree(fig_cleanup_dir, ignore_errors=True)
 
-    # Render PDF pages to JPEG for frontend preview
+    file_path_obj = Path(file_path)
+    is_pdf = file_path_obj.suffix.lower() == ".pdf"
+
+    if not is_pdf:
+        # ── Non-PDF path: direct text extraction ──
+        logger.info("文档 %d: 非 PDF 文件，直接提取文本 …", doc_id)
+        from app.services.pdf_text_extractor import extract_text
+        try:
+            content_md = extract_text(file_path_obj)
+        except Exception as e:
+            logger.error("文档 %d: 文本提取失败: %s", doc_id, e)
+            _set_status(doc_id, "error")
+            return
+
+        page_map = {"1": 1}
+        pages_md_list = [content_md]
+
+        # 非 PDF 文档文本已准确，无需人工审核，直接标记为 reviewed 并自动结构化
+        md_status = "reviewed"
+
+        conn = get_connection()
+        try:
+            conn.execute(
+                text("UPDATE documents SET pages_md = :pages_md, content_md = :content_md, "
+                     "md_status = :md_status, page_count = 1, page_map = :page_map WHERE id = :id"),
+                {"pages_md": json.dumps(pages_md_list, ensure_ascii=False),
+                 "content_md": content_md,
+                 "md_status": md_status,
+                 "page_map": json.dumps(page_map), "id": doc_id}
+            )
+            conn.commit()
+            logger.info("文档 %d: 文本提取完成, md_status=%s", doc_id, md_status)
+        finally:
+            conn.close()
+
+        _set_status(doc_id, "done", pages_total=1, pages_processed=1)
+
+        # 所有非 PDF 文档自动结构化
+        logger.info("文档 %d: 非 PDF 文档，自动触发结构化 …", doc_id)
+        try:
+            _auto_structure(doc_id)
+        except Exception as e:
+            logger.error("文档 %d: 自动结构化失败: %s", doc_id, e)
+            conn = get_connection()
+            try:
+                conn.execute(text("UPDATE documents SET md_status = 'failed' WHERE id = :id"), {"id": doc_id})
+                conn.commit()
+            finally:
+                conn.close()
+        return
+
+    # ── PDF path: render → GLM-OCR ──
     import fitz
     pdf_doc = fitz.open(file_path)
     total_pages = len(pdf_doc)
@@ -221,105 +595,48 @@ def process_document(doc_id: int, file_path: str):
             parts.append(f"<!-- page={i+1} -->\n\n{content.strip()}")
     content_md = "\n\n".join(parts)
 
+    # Non-standards skip review and auto-structure
+    md_status = "pending" if is_standard else "reviewed"
+
     # Save per-page markdown to DB (pages_md as JSON array)
     conn = get_connection()
     try:
         conn.execute(
             text("UPDATE documents SET pages_md = :pages_md, content_md = :content_md, "
-                 "md_status = 'pending', page_count = :count, page_map = :page_map WHERE id = :id"),
+                 "md_status = :md_status, page_count = :count, page_map = :page_map WHERE id = :id"),
             {"pages_md": json.dumps(pages_md_list, ensure_ascii=False),
              "content_md": content_md,
+             "md_status": md_status,
              "count": total_pages,
              "page_map": json.dumps(page_map), "id": doc_id}
         )
         conn.commit()
-        logger.info("文档 %d: 保存 %d 页 Markdown, md_status=pending",
-                     doc_id, len(pages_md_list))
+        logger.info("文档 %d: 保存 %d 页 Markdown, md_status=%s",
+                     doc_id, len(pages_md_list), md_status)
     finally:
         conn.close()
 
     _set_status(doc_id, "done", pages_total=total_pages, pages_processed=total_pages)
 
+    if not is_standard:
+        logger.info("文档 %d: 非规范类型，自动触发结构化 …", doc_id)
+        try:
+            _auto_structure(doc_id)
+        except Exception as e:
+            logger.error("文档 %d: 自动结构化失败: %s", doc_id, e)
+            conn = get_connection()
+            try:
+                conn.execute(text("UPDATE documents SET md_status = 'failed' WHERE id = :id"), {"id": doc_id})
+                conn.commit()
+            finally:
+                conn.close()
+
 
 async def structure_document_clauses(doc_id: int):
-    """Phase 2: Trigger DeepSeek structuring on reviewed markdown. Called by admin."""
-    from app.services.llm_service import structure_document, compute_md_offsets
-
-    conn = get_connection()
-    try:
-        row = conn.execute(
-            text("SELECT content_md FROM documents WHERE id = :id AND md_status = 'reviewed'"),
-            {"id": doc_id}
-        ).fetchone()
-        if not row or not row.content_md:
-            raise ValueError("Document not found or markdown not reviewed yet")
-
-        content_md = row.content_md
-        clauses = await structure_document(content_md)
-        clauses = compute_md_offsets(clauses, content_md)
-
-        inserted = 0
-        for clause in clauses:
-            clause_number = clause.get("clause_number", "") or ""
-            # Derive chapter_title as the parent in the numbering hierarchy
-            # "1" → "0" (0 = this standard), "1.1" → "1", "1.1.1" → "1.1"
-            parts = clause_number.split(".")
-            chapter_title = "0" if len(parts) <= 1 else ".".join(parts[:-1])
-
-            conn.execute(
-                text("""INSERT INTO clauses
-                    (doc_id, clause_number, clause_title, content, clause_type,
-                     page_number, keywords, chapter_title, md_offset, md_length, is_corrected)
-                    VALUES (:doc_id, :clause_number, :clause_title, :content,
-                            :clause_type, :page_number, :keywords,
-                            :chapter_title, :md_offset, :md_length, 0)"""),
-                {
-                    "doc_id": doc_id,
-                    "clause_number": clause_number,
-                    "clause_title": clause.get("title", ""),
-                    "content": clause.get("content", ""),
-                    "clause_type": "normal",
-                    "page_number": clause.get("page", 0),
-                    "keywords": json.dumps(clause.get("keywords", []), ensure_ascii=False),
-                    "chapter_title": chapter_title,
-                    "md_offset": clause.get("md_offset", 0),
-                    "md_length": clause.get("md_length", 0),
-                }
-            )
-            inserted += 1
-        conn.execute(
-            text("UPDATE documents SET md_status = 'done' WHERE id = :id"),
-            {"id": doc_id}
-        )
-        conn.commit()
-        logger.info("Document %d: structured %d clauses from reviewed markdown",
-                     doc_id, inserted)
-
-        # Build vector embeddings for search — vss_clauses was emptied during reprocess
-        if inserted > 0:
-            try:
-                clause_rows = conn.execute(
-                    text("SELECT id, content FROM clauses WHERE doc_id = :doc_id"),
-                    {"doc_id": doc_id}
-                ).fetchall()
-                new_ids = [r.id for r in clause_rows]
-                new_contents = [r.content for r in clause_rows]
-                if new_ids:
-                    from app.services.vector_service import embed_texts
-                    embeddings = embed_texts(new_contents)
-                    conn.execute(
-                        text("INSERT INTO vss_clauses (clause_id, embedding) VALUES (:clause_id, :embedding)"),
-                        [{"clause_id": cid, "embedding": json.dumps(emb)}
-                         for cid, emb in zip(new_ids, embeddings)]
-                    )
-                    conn.commit()
-                    logger.info("Document %d: inserted %d vectors", doc_id, len(new_ids))
-            except Exception as vec_err:
-                logger.error("Failed to build vectors for doc %d: %s", doc_id, vec_err)
-
-        return {"message": f"Structured {inserted} clauses", "total": inserted}
-    finally:
-        conn.close()
+    """Phase 2: Structure document by Markdown headings. No LLM. Called by admin."""
+    result = _structure_by_headings(doc_id)
+    _rebuild_chunks_qmd(doc_id)
+    return result
 
 
 def check_duplicate(title: str, code: str, file_hash: str) -> dict | None:
@@ -362,8 +679,14 @@ async def upload_document(
     doc_type: str = Form("规范"),
     user: dict = Depends(require_admin)
 ):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+    # 文件类型校验：规范必须PDF，其他支持PDF/DOC/DOCX/MD
+    if doc_type == "规范":
+        allowed_exts = [".pdf"]
+    else:
+        allowed_exts = [".pdf", ".doc", ".docx", ".md"]
+    if not file.filename or not any(file.filename.lower().endswith(ext) for ext in allowed_exts):
+        ext_list = ", ".join(e.upper() for e in allowed_exts)
+        raise HTTPException(status_code=400, detail=f"该文档类型仅支持 {ext_list} 格式")
 
     if doc_type not in _DOC_TYPES:
         raise HTTPException(status_code=400, detail=f"无效的文档类型，可选：{', '.join(sorted(_DOC_TYPES))}")
@@ -416,13 +739,21 @@ async def upload_document(
 async def upload_documents_batch(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
+    doc_type: str = Form("范文"),
     user: dict = Depends(require_admin)
 ):
-    """批量上传多个 PDF 文件。每个文件的标题使用文件名（去掉 .pdf 后缀）。"""
+    """批量上传多个文档文件。每个文件的标题使用文件名（去掉后缀）。不接受规范类型。"""
+    if doc_type == "规范":
+        raise HTTPException(status_code=400, detail="规范类型不支持批量上传，请使用单个上传")
+
+    if doc_type not in _DOC_TYPES:
+        raise HTTPException(status_code=400, detail=f"无效的文档类型，可选：{', '.join(sorted(_DOC_TYPES - {'规范'}))}")
+
+    allowed_exts = [".pdf", ".doc", ".docx", ".md"]
     results = []
     for file in files:
-        if not file.filename or not file.filename.lower().endswith(".pdf"):
-            results.append({"filename": file.filename, "status": "error", "detail": "Only PDF files are supported"})
+        if not file.filename or not any(file.filename.lower().endswith(ext) for ext in allowed_exts):
+            results.append({"filename": file.filename, "status": "error", "detail": "批量上传仅支持 PDF、DOC、DOCX、MD 格式"})
             continue
         content = await file.read()
         file_hash = hashlib.sha256(content).hexdigest()
@@ -440,8 +771,8 @@ async def upload_documents_batch(
 
         conn = get_connection()
         result = conn.execute(
-            text("INSERT INTO documents (title, filename, file_path, file_hash) VALUES (:title, :filename, :file_path, :file_hash)"),
-            {"title": title, "filename": filename, "file_path": file_path, "file_hash": file_hash}
+            text("INSERT INTO documents (title, filename, file_path, file_hash, doc_type) VALUES (:title, :filename, :file_path, :file_hash, :doc_type)"),
+            {"title": title, "filename": filename, "file_path": file_path, "file_hash": file_hash, "doc_type": doc_type}
         )
         doc_id = result.lastrowid
         conn.commit()
@@ -456,14 +787,193 @@ async def upload_documents_batch(
 @router.get("", response_model=DocumentListResponse)
 def list_documents(user: dict = Depends(get_current_user)):
     conn = get_connection()
-    rows = conn.execute(
-        text("SELECT * FROM documents ORDER BY created_at DESC")
-    ).fetchall()
-    conn.close()
-    return DocumentListResponse(
-        documents=[_doc_from_row(row) for row in rows],
-        total=len(rows)
-    )
+    try:
+        rows = conn.execute(text("""
+            SELECT d.*,
+                (SELECT COUNT(*) FROM clauses c WHERE c.doc_id = d.id) AS clause_count,
+                (SELECT COUNT(*) FROM vss_clauses v WHERE v.clause_id IN
+                    (SELECT id FROM clauses WHERE doc_id = d.id)) AS chunk_count
+            FROM documents d
+            ORDER BY d.created_at DESC
+        """)).fetchall()
+        return DocumentListResponse(
+            documents=[_doc_from_row(row) for row in rows],
+            total=len(rows)
+        )
+    finally:
+        conn.close()
+
+
+@router.get("/mdreview-docs", response_model=DocumentListResponse)
+def list_mdreview_docs(user: dict = Depends(require_admin)):
+    """返回 Markdown 审核页面需要的文档列表。
+    只返回：status='done', md_status='pending' 或 'reviewed',
+    content_md 不为空, 且没有 clauses 的文档。
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute(text("""
+            SELECT d.* FROM documents d
+            WHERE d.status = 'done'
+              AND d.md_status IN ('pending', 'reviewed')
+              AND d.content_md IS NOT NULL
+              AND d.content_md != ''
+              AND NOT EXISTS (SELECT 1 FROM clauses c WHERE c.doc_id = d.id)
+            ORDER BY d.created_at DESC
+        """)).fetchall()
+        return DocumentListResponse(
+            documents=[_doc_from_row(row) for row in rows],
+            total=len(rows)
+        )
+    finally:
+        conn.close()
+
+
+# ── 范文写作技巧分析 ──
+_STATUS_FILE = Path(__file__).resolve().parent.parent.parent / "data" / ".fanwen_analysis_status.json"
+_DEFAULT_STATUS = {"running": False, "mode": "", "result": "", "error": ""}
+
+
+def _read_status() -> dict:
+    try:
+        if _STATUS_FILE.exists():
+            return json.loads(_STATUS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return dict(_DEFAULT_STATUS)
+
+
+def _write_status(status: dict):
+    try:
+        _STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _STATUS_FILE.write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        logger.warning("Failed to write fanwen status file: %s", e)
+
+
+def _parse_analysis_output(stdout: str) -> str:
+    """从脚本 stdout/stderr 中提取结构化分析结果摘要。"""
+    import re as _re
+    lines = stdout.strip().splitlines()
+    total_found = 0
+    categories = []        # (name, doc_count, analyzed_ok)
+    analyzed_count = 0
+    updated_count = 0
+    no_unanalyzed = False
+    no_new_results = False
+
+    for line in lines:
+        # Strip log prefix like "2026-06-01 00:54:44,030 [INFO] analyze_fanwen_style: "
+        msg = _re.sub(r"^\d{4}-\d{2}-\d{2}[\s\d:,]+\s*\[\w+\]\s+\w+:\s*", "", line).strip()
+        if not msg:
+            continue
+
+        # "Found 5 范文 documents"
+        if msg.startswith("Found") and "范文 documents" in msg:
+            m = _re.search(r"Found\s+(\d+)", msg)
+            if m:
+                total_found = int(m.group(1))
+        # "  讲话稿: 3 docs"  (category grouping line)
+        elif "docs" in msg and msg.count(":") == 1:
+            m = _re.match(r"\s*(.+?)\s*:\s*(\d+)\s*docs", msg)
+            if m:
+                categories.append((m.group(1).strip(), int(m.group(2)), False))
+        # "Analyzing '讲话稿' (3 docs, 3 samples)"
+        elif msg.startswith("Analyzing") and "docs" in msg:
+            m = _re.search(r"'([^']+)'", msg)
+            if m:
+                name = m.group(1)
+                for i, (cn, cnt, _) in enumerate(categories):
+                    if cn == name:
+                        categories[i] = (cn, cnt, True)
+                        break
+        # "Analysis complete: N categories analyzed, M docs marked"
+        elif "Analysis complete" in msg:
+            m = _re.search(r"(\d+)\s+categories", msg)
+            if m:
+                analyzed_count = int(m.group(1))
+        # "Updated 范文写作技巧.json with N categories"
+        elif "Updated" in msg and "范文写作技巧.json" in msg:
+            m = _re.search(r"(\d+)\s+categories", msg)
+            if m:
+                updated_count = int(m.group(1))
+        elif "No unanalyzed" in msg:
+            no_unanalyzed = True
+        elif "No new results" in msg:
+            no_new_results = True
+
+    # Build readable summary
+    if no_unanalyzed:
+        return "没有未分析的范文（所有范文已完成风格分析）"
+
+    if no_new_results:
+        return "没有新的分析结果（所有范文已分析过）"
+
+    parts = []
+    if total_found > 0:
+        parts.append(f"本次处理 {total_found} 篇范文，涉及 {len(categories)} 个类别")
+    parts.append("")
+    for name, count, ok in categories:
+        status = "写作技巧已更新" if ok else "等待分析"
+        parts.append(f"  [{name}]  {count} 篇范文 → {status}")
+    parts.append("")
+    if analyzed_count > 0:
+        parts.append(f"完成分析：{analyzed_count} 个类别")
+    if updated_count > 0:
+        parts.append(f"范文写作技巧.json 已更新：{updated_count} 个类别")
+    return "\n".join(parts)
+
+
+@router.post("/analyze-fanwen-style")
+async def trigger_fanwen_style_analysis(
+    background_tasks: BackgroundTasks,
+    force: bool = Query(False, description="全量重跑所有范文"),
+    user: dict = Depends(require_admin),
+):
+    """后台启动范文写作技巧分析（增量或全量）。"""
+    status = _read_status()
+    if status["running"]:
+        raise HTTPException(status_code=409, detail="已有分析任务正在运行，请等待完成")
+
+    mode = "全量" if force else "增量"
+    _write_status({"running": True, "mode": mode, "result": "", "error": ""})
+    background_tasks.add_task(_run_fanwen_style_analysis, force)
+    logger.info("范文写作技巧分析已启动（%s模式）", mode)
+    return {"message": f"范文写作技巧分析已启动（{mode}模式），后台处理中..."}
+
+
+@router.get("/analyze-fanwen-style/status")
+def get_fanwen_style_status(user: dict = Depends(require_admin)):
+    """查询范文写作技巧分析状态。"""
+    return _read_status()
+
+
+def _run_fanwen_style_analysis(force: bool):
+    """在子进程中运行 analyze_fanwen_style.py 脚本。"""
+    import subprocess
+    import sys
+    script_path = Path(__file__).resolve().parent.parent.parent / "scripts" / "analyze_fanwen_style.py"
+    cmd = [sys.executable, str(script_path)]
+    if force:
+        cmd.append("--force")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode != 0:
+            msg = f"分析失败 (exit={result.returncode}):\n{result.stderr[:500]}"
+            logger.error("analyze_fanwen_style 失败:\n%s", result.stderr)
+            _write_status({"running": False, "mode": _read_status().get("mode", ""), "result": "", "error": msg})
+        else:
+            # logger.info() 输出到 stderr，所以需要合并两者解析
+            combined_output = result.stdout + "\n" + result.stderr
+            summary = _parse_analysis_output(combined_output)
+            logger.info("analyze_fanwen_style 完成:\n%s", combined_output)
+            _write_status({"running": False, "mode": _read_status().get("mode", ""), "result": summary, "error": ""})
+    except subprocess.TimeoutExpired:
+        _write_status({"running": False, "mode": _read_status().get("mode", ""), "result": "", "error": "分析超时（600秒）"})
+        logger.error("analyze_fanwen_style 超时")
+    except Exception as e:
+        _write_status({"running": False, "mode": _read_status().get("mode", ""), "result": "", "error": str(e)})
+        logger.exception("analyze_fanwen_style 异常: %s", e)
 
 
 @router.get("/{doc_id}", response_model=DocumentResponse)
@@ -496,6 +1006,25 @@ def get_document_status(doc_id: int, user: dict = Depends(get_current_user)):
         "pages_total": row.pages_total,
         "pages_processed": row.pages_processed
     }
+
+
+@router.get("/{doc_id}/standards-md")
+def get_standards_md(doc_id: int, user: dict = Depends(get_current_user)):
+    """获取文档的 Markdown 内容（content_md 和 pages_md）。"""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            text("SELECT content_md, pages_md FROM documents WHERE id = :id"),
+            {"id": doc_id}
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        return {
+            "content_md": row.content_md or "",
+            "pages_md": row.pages_md or "[]"
+        }
+    finally:
+        conn.close()
 
 
 @router.get("/{doc_id}/page/{page_num}")
@@ -861,9 +1390,9 @@ async def trigger_structure(doc_id: int, user: dict = Depends(require_admin)):
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
-    if row.md_status != "reviewed":
+    if row.md_status not in ("reviewed", "pending", "structuring"):
         raise HTTPException(status_code=400,
-                            detail=f"Markdown status is '{row.md_status}', expected 'reviewed'")
+                            detail=f"Markdown status is '{row.md_status}', expected 'reviewed' or 'pending'")
     try:
         result = await structure_document_clauses(doc_id)
         return result

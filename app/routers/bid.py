@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 
 from app import config
@@ -148,7 +148,7 @@ async def generate_bid_chapter(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info()
+    company_info_dict = get_company_info(company_id=req.company_id)
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     previous_chapters = session.get("chapters", [])
@@ -195,7 +195,7 @@ async def generate_all_chapters_endpoint(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info()
+    company_info_dict = get_company_info(company_id=req.company_id)
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     reference_text = session.get("reference_text", "")
@@ -493,6 +493,32 @@ async def create_company_info(
     )
 
 
+@router.post("/company-info/reorder")
+async def reorder_company_info(
+    req: list[dict],
+    user: dict = Depends(get_current_user),
+):
+    """Batch update sort_order for company info entries (drag-and-drop)."""
+    conn = get_connection()
+    try:
+        for entry in req:
+            item_id = entry.get("id")
+            sort_order = entry.get("sort_order", 0)
+            conn.execute(
+                company_info.update()
+                .where(company_info.c.id == item_id)
+                .values(sort_order=sort_order)
+            )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to reorder company info")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+    return {"detail": "排序已更新"}
+
+
 @router.put("/company-info/{item_id}", response_model=CompanyInfoResponse)
 async def update_company_info(
     item_id: int,
@@ -584,6 +610,32 @@ async def delete_company_info(
     return {"detail": "已删除"}
 
 
+@router.put("/company-info/reorder")
+async def reorder_company_info(
+    req: list[dict],
+    user: dict = Depends(get_current_user),
+):
+    """Batch update sort_order for company info entries (drag-and-drop)."""
+    conn = get_connection()
+    try:
+        for entry in req:
+            item_id = entry.get("id")
+            sort_order = entry.get("sort_order", 0)
+            conn.execute(
+                company_info.update()
+                .where(company_info.c.id == item_id)
+                .values(sort_order=sort_order)
+            )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to reorder company info")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+    return {"detail": "排序已更新"}
+
+
 @router.post("/company-info/{item_id}/upload/{field_key}")
 async def upload_company_doc(
     item_id: int,
@@ -672,3 +724,31 @@ async def delete_company_file(
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         conn.close()
+
+
+@router.get("/company-info/{item_id}/files/{field_key}")
+async def get_company_file(
+    item_id: int,
+    field_key: str,
+    user: dict = Depends(get_current_user),
+):
+    """Serve a scanned document for preview/download."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            company_info.select().where(company_info.c.id == item_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="条目不存在")
+        file_paths = json.loads(row.file_paths) if row.file_paths else {}
+        if isinstance(file_paths, list):
+            file_paths = {}
+        path = file_paths.get(field_key)
+        if not path:
+            raise HTTPException(status_code=404, detail="文件不存在或未上传")
+        if not Path(path).exists():
+            raise HTTPException(status_code=404, detail="文件已丢失")
+    finally:
+        conn.close()
+
+    return FileResponse(path)

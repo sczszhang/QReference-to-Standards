@@ -29,7 +29,7 @@ def _clear_tables():
     conn = get_connection()
     try:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
-        for tbl in ("feedbacks", "figures", "vss_clauses", "review_comments",
+        for tbl in ("feedbacks", "figures", "chunks", "review_comments",
                     "review_audit_log", "clause_reviews", "standard_assets",
                     "ocr_jobs", "clauses", "documents", "users"):
             conn.execute(text(f"TRUNCATE TABLE {tbl}"))

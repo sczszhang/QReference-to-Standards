@@ -1,4 +1,6 @@
 import logging
+import sqlite3
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -41,6 +43,18 @@ class DocumentIndexer:
         self._client = None
         self._collection = None
         self._initialized = True
+
+    def _with_retry(self, fn, *args, max_retries=5, delay=0.5, **kwargs):
+        """Execute fn with retry on SQLite locking errors."""
+        for attempt in range(max_retries):
+            try:
+                return fn(*args, **kwargs)
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e) and attempt < max_retries - 1:
+                    time.sleep(delay * (attempt + 1))
+                    continue
+                raise
+        return None  # unreachable
 
     def _ensure_client(self):
         if self._client is None:
@@ -116,7 +130,7 @@ class DocumentIndexer:
             client, collection = self._ensure_client()
             for chunk in chunks:
                 doc_id = f"{doc_code}__{chunk['chunk_id']}"
-                collection.add_document(
+                self._with_retry(collection.add_document,
                     document_id=doc_id,
                     markdown=chunk["text"],
                     metadata={
@@ -211,7 +225,7 @@ class DocumentIndexer:
             prefix = f"{doc_code}__"
             matched = [did for did in doc_ids if did.startswith(prefix)]
             for did in matched:
-                collection.delete_document(did)
+                self._with_retry(collection.delete_document, did)
             logger.info("Removed %d chunks for %s", len(matched), doc_code)
             return len(matched)
         except Exception:

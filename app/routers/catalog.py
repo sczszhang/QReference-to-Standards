@@ -1,5 +1,4 @@
 import logging
-import re
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from app.database import get_connection
@@ -11,37 +10,27 @@ router = APIRouter(prefix="/api/catalog", tags=["catalog"])
 
 @router.get("")
 def get_catalog(user: dict = Depends(get_current_user)):
-    """Return a grouped catalog of documents by standard category."""
+    """Return a grouped catalog of documents by doc_type category."""
     conn = get_connection()
     rows = conn.execute(
         text("""
-            SELECT d.id, d.title, d.code, d.status, d.page_count,
+            SELECT d.id, d.title, d.code, d.doc_type, d.page_count,
                    (SELECT COUNT(*) FROM clauses WHERE doc_id = d.id) as clause_count
             FROM documents d
             WHERE d.status = 'done'
-            ORDER BY d.code, d.title
+            ORDER BY d.doc_type, d.code, d.title
         """)
     ).fetchall()
     conn.close()
 
-    # Group by prefix (e.g., GB, GB/T, CH, CJJ)
+    # Group by doc_type
+    group_order = ["规范", "法律法规", "规章制度", "收费标准", "范文"]
     groups = {}
     for row in rows:
-        code = row.code or ""
-        # Extract prefix: everything before the first space or number
-        prefix = ""
-        if "/" in code:
-            prefix = code.split("/")[0] + "/T"
-        else:
-            m = re.match(r"^([A-Z]+)", code)
-            if m:
-                prefix = m.group(1)
-        if not prefix:
-            prefix = "其他"
-
-        if prefix not in groups:
-            groups[prefix] = {"prefix": prefix, "documents": []}
-        groups[prefix]["documents"].append({
+        dt = row.doc_type or "其他"
+        if dt not in groups:
+            groups[dt] = {"prefix": dt, "documents": []}
+        groups[dt]["documents"].append({
             "id": row.id,
             "title": row.title,
             "code": row.code,
@@ -49,7 +38,14 @@ def get_catalog(user: dict = Depends(get_current_user)):
             "clause_count": row.clause_count
         })
 
+    # Sort groups: known types in defined order, unknown types at the end
+    def sort_key(g):
+        try:
+            return (0, group_order.index(g["prefix"]))
+        except ValueError:
+            return (1, g["prefix"])
+
     return {
-        "groups": sorted(groups.values(), key=lambda g: g["prefix"]),
+        "groups": sorted(groups.values(), key=sort_key),
         "total": len(rows)
     }

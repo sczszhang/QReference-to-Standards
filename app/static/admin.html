@@ -50,6 +50,10 @@
             <span class="nav-icon">&#x1F4D6;</span>
             Markdown 审核
           </button>
+          <button data-tab="company">
+            <span class="nav-icon">&#x1F3E2;</span>
+            企业信息
+          </button>
         </nav>
       </aside>
 
@@ -67,7 +71,7 @@
             <div class="form-row">
               <div class="form-group">
                 <label>文档类型 *</label>
-                <select name="doc_type" id="upload-doc-type" required style="padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:14px;font-family:var(--font-body);outline:none">
+                <select name="doc_type" id="upload-doc-type" required style="padding:10px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:14px;font-family:var(--font-body);outline:none">
                   <option value="规范">规范</option>
                   <option value="收费标准">收费标准</option>
                   <option value="规章制度">规章制度</option>
@@ -94,31 +98,44 @@
               <input type="text" name="description" placeholder="文档内容简介（可选）">
             </div>
             <div class="form-group">
-              <label>PDF 文件 *</label>
-              <input type="file" name="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.rtf" required>
+              <label id="upload-file-label">文件 *</label>
+              <input type="file" name="file" id="upload-file-input" accept=".pdf" required>
             </div>
             <button type="submit" class="btn btn-primary" style="width:auto">上传并处理</button>
             <span style="font-size:12px;color:var(--text-muted);margin-left:12px">上传后自动提取文本和向量索引（PDF 走 OCR，其他格式直接提取文本）</span>
           </form>
 
-          <!-- Batch Upload (temporarily disabled)
+          <!-- Batch Upload -->
           <div class="upload-form">
             <h3>批量上传</h3>
+            <div class="form-row" style="margin-bottom:12px">
+              <div class="form-group">
+                <label>文档类型</label>
+                <select id="batch-doc-type" style="padding:8px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px">
+                  <option value="范文">范文</option>
+                  <option value="收费标准">收费标准</option>
+                  <option value="规章制度">规章制度</option>
+                  <option value="法律法规">法律法规</option>
+                  <option value="合同模板">合同模板</option>
+                  <option value="技术方案">技术方案</option>
+                  <option value="政策文件">政策文件</option>
+                </select>
+              </div>
+            </div>
             <div class="batch-upload-area" id="batch-upload-area">
               <div class="batch-icon">&#x1F4C1;</div>
-              <p>拖拽 PDF 文件到此处，或点击选择</p>
-              <p class="batch-sub">支持同时选择多个 PDF 文件</p>
+              <p>拖拽文件到此处，或点击选择</p>
+              <p class="batch-sub">支持 PDF、DOC、DOCX、MD 格式</p>
             </div>
-            <input type="file" id="batch-file-input" accept=".pdf" multiple style="display:none">
+            <input type="file" id="batch-file-input" accept=".pdf,.doc,.docx,.md" multiple style="display:none">
             <div class="batch-results" id="batch-results"></div>
             <button class="btn btn-primary" id="batch-upload-btn" style="width:auto;margin-top:16px;display:none">开始上传</button>
           </div>
-          -->
 
           <!-- Document Table -->
           <div style="margin-top:28px">
-            <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-              <select id="doc-type-filter" style="padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px">
+            <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap">
+              <select id="doc-type-filter" style="padding:8px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px">
                 <option value="">全部类型</option>
                 <option value="规范">规范</option>
                 <option value="收费标准">收费标准</option>
@@ -129,6 +146,9 @@
                 <option value="政策文件">政策文件</option>
                 <option value="范文">范文</option>
               </select>
+              <span style="flex:1"></span>
+              <button class="btn btn-sm" id="btn-fanwen-incremental" style="background:var(--info);color:#fff">范文分析：增量</button>
+              <button class="btn btn-sm" id="btn-fanwen-full" style="background:var(--warning);color:#000">范文分析：全量</button>
             </div>
             <table class="doc-table">
               <thead>
@@ -174,7 +194,7 @@
           <div class="admin-header">
             <h3>反馈管理</h3>
             <div style="display:flex;gap:8px">
-              <select id="feedback-status-filter" style="padding:6px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px">
+              <select id="feedback-status-filter" style="padding:6px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px">
                 <option value="">全部状态</option>
                 <option value="pending">待确认</option>
                 <option value="confirmed">已确认</option>
@@ -200,9 +220,9 @@
                   <p><strong>状态：</strong><span id="fd-status"></span></p>
                   <p><strong>提交时间：</strong><span id="fd-time"></span></p>
                   <p style="margin-top:12px"><strong>错误描述：</strong></p>
-                  <p id="fd-description" style="background:var(--bg);padding:12px;border-radius:6px;margin-top:4px"></p>
+                  <p id="fd-description" style="background:var(--bg);padding:12px;margin-top:4px"></p>
                   <p style="margin-top:12px"><strong>建议修正：</strong></p>
-                  <p id="fd-correction" style="background:var(--bg);padding:12px;border-radius:6px;margin-top:4px"></p>
+                  <p id="fd-correction" style="background:var(--bg);padding:12px;margin-top:4px"></p>
                 </div>
               </div>
               <div class="upload-form" style="margin-bottom:0">
@@ -211,11 +231,11 @@
                   <span style="font-size:12px;color:var(--text-muted)">当前条文内容（可编辑）</span>
                   <button class="btn btn-ghost btn-xs" id="fd-toggle-preview">预览渲染效果</button>
                 </div>
-                <textarea id="fd-clause-content" style="width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical"></textarea>
-                <div id="fd-content-preview" style="display:none;width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:13px;line-height:1.8;color:var(--text-secondary);overflow-y:auto"></div>
+                <textarea id="fd-clause-content" style="width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical"></textarea>
+                <div id="fd-content-preview" style="display:none;width:100%;min-height:200px;padding:12px;background:var(--bg);border:1px solid var(--border);font-size:13px;line-height:1.8;color:var(--text-secondary);overflow-y:auto"></div>
                 <div class="form-group" style="margin-top:12px">
                   <label>管理员备注</label>
-                  <textarea id="fd-admin-note" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical;min-height:60px"></textarea>
+                  <textarea id="fd-admin-note" style="width:100%;padding:8px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);font-size:13px;font-family:var(--font-body);outline:none;resize:vertical;min-height:60px"></textarea>
                 </div>
                 <div style="display:flex;gap:8px;margin-top:16px">
                   <button class="btn btn-primary btn-sm" id="fd-btn-confirm" style="background:var(--info)">确认反馈</button>
@@ -305,6 +325,51 @@
                 </div>
             </div>
         </div>
+
+        <!-- Company Info Tab -->
+        <div class="tab-content" id="tab-company">
+          <div class="admin-header">
+            <h3>企业信息管理</h3>
+            <span style="font-size:12px;color:var(--text-muted)">预置企业信息，生成标书时自动关联</span>
+          </div>
+
+          <!-- Company selector -->
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;padding:12px 16px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px">
+            <label style="font-size:13px;font-weight:600;white-space:nowrap">当前公司:</label>
+            <select id="company-selector" style="flex:1;max-width:300px;padding:6px 10px;background:var(--bg);border:1px solid var(--border);color:var(--text-primary);border-radius:4px;font-size:13px">
+              <option value="">加载中...</option>
+            </select>
+            <button class="btn btn-sm btn-ghost" onclick="showAddCompanyDialog()">+ 新增公司</button>
+            <button class="btn btn-sm btn-ghost" onclick="showEditCompanyDialog()" id="edit-company-btn" style="display:none">编辑公司</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteCurrentCompany()" id="delete-company-btn" style="display:none">删除公司</button>
+          </div>
+
+          <!-- Category tabs -->
+          <div style="display:flex;gap:8px;margin-bottom:20px;border-bottom:1px solid var(--border);padding-bottom:8px">
+            <button class="btn btn-sm btn-ghost company-cat-btn active" data-cat="basic_info">单位概况</button>
+            <button class="btn btn-sm btn-ghost company-cat-btn" data-cat="personnel">人员信息</button>
+            <button class="btn btn-sm btn-ghost company-cat-btn" data-cat="qualification">资质证书</button>
+            <button class="btn btn-sm btn-ghost company-cat-btn" data-cat="award">获奖情况</button>
+            <button class="btn btn-sm btn-ghost company-cat-btn" data-cat="performance">过往业绩</button>
+            <button class="btn btn-sm btn-ghost company-cat-btn" data-cat="other">其他</button>
+          </div>
+
+          <!-- Add form -->
+          <div class="upload-form" style="margin-bottom:20px">
+            <h3 id="company-form-title">添加条目</h3>
+            <div id="company-form-fields"></div>
+            <div id="company-file-fields" style="margin-top:12px"></div>
+            <div style="display:flex;gap:8px;margin-top:12px">
+              <button class="btn btn-primary" id="company-save-btn" style="width:auto">保存</button>
+              <button class="btn btn-ghost btn-sm" id="company-cancel-btn" style="display:none">取消编辑</button>
+            </div>
+          </div>
+
+          <!-- Items list -->
+          <div id="company-items-list">
+            <p style="color:var(--text-muted);font-size:14px">加载中...</p>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -320,6 +385,17 @@
       </div>
       <div id="figure-browser-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px"></div>
       <div id="figure-browser-empty" style="display:none;text-align:center;padding:32px;color:var(--text-muted)">该文档暂无图形</div>
+    </div>
+  </div>
+
+  <!-- 范文分析结果 Modal -->
+  <div class="feedback-modal-overlay" id="fanwen-result-overlay" style="display:none" onclick="if(event.target===this)closeFanwenResult()">
+    <div class="feedback-modal" style="width:600px;max-width:90vw">
+      <h3 id="fanwen-result-title">范文分析结果</h3>
+      <pre id="fanwen-result-body" style="background:var(--bg);padding:16px;border-radius:8px;font-size:13px;line-height:1.7;max-height:400px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;color:var(--text-secondary);margin:12px 0"></pre>
+      <div class="modal-actions">
+        <button class="btn btn-primary btn-sm" onclick="closeFanwenResult()">确定</button>
+      </div>
     </div>
   </div>
 

@@ -8,6 +8,7 @@ import httpx
 
 from app.config import DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from app.database import get_connection, company_info
+from app.services.prompts import strip_meta_commentary
 from app.services.prompts.bid_prompts import (
     BID_ANALYSIS_SYSTEM,
     BID_OUTLINE_SYSTEM,
@@ -78,17 +79,21 @@ CATEGORY_LABELS = {
     "personnel": "人员信息",
     "qualification": "资质证书",
     "award": "获奖情况",
+    "performance": "过往业绩",
     "other": "其他",
 }
 
 
-def get_company_info() -> dict:
-    """Fetch all company info from the database, grouped by category."""
+def get_company_info(company_id: int = None) -> dict:
+    """Fetch all company info from the database, grouped by category.
+    Optionally filter by company_id.
+    """
     conn = get_connection()
     try:
-        rows = conn.execute(
-            company_info.select().order_by(company_info.c.category, company_info.c.sort_order)
-        ).fetchall()
+        query = company_info.select()
+        if company_id:
+            query = query.where(company_info.c.company_id == company_id)
+        rows = conn.execute(query.order_by(company_info.c.category, company_info.c.sort_order)).fetchall()
     finally:
         conn.close()
 
@@ -100,8 +105,8 @@ def get_company_info() -> dict:
         grouped[cat].append({
             "id": row.id,
             "title": row.title,
-            "content": row.content or "",
-            "file_paths": json.loads(row.file_paths) if row.file_paths else [],
+            "content": row.content or "{}",
+            "file_paths": json.loads(row.file_paths) if row.file_paths else {},
         })
     return grouped
 
@@ -119,13 +124,22 @@ def _format_company_info_for_prompt(company_info_dict: dict) -> str:
         parts.append(f"【{cat_label}】")
         for item in items:
             title = item.get("title", "")
-            content = item.get("content", "")
-            if title and content:
-                parts.append(f"- {title}: {content}")
-            elif title:
+            content = item.get("content", "{}")
+            file_paths = item.get("file_paths", {})
+
+            # Parse structured JSON content
+            try:
+                fields = json.loads(content) if isinstance(content, str) else content
+            except json.JSONDecodeError:
+                fields = {"内容": content}
+
+            if title:
                 parts.append(f"- {title}")
-            elif content:
-                parts.append(f"- {content}")
+            for k, v in fields.items():
+                if v:
+                    parts.append(f"  - {k}: {v}")
+            if file_paths:
+                parts.append(f"  - 附件: {', '.join(file_paths.keys())}")
         parts.append("")
 
     return "\n".join(parts).strip()
@@ -425,6 +439,46 @@ def _fallback_outline_tree() -> list:
     ]
 
 
+async def _api_stream_chunks(messages: list) -> AsyncGenerator[str, None]:
+    """Shared helper: stream chat-completion chunks from DeepSeek API.
+
+    Yields raw content deltas (not SSE-formatted). Returns silently on error.
+    """
+    if not DEEPSEEK_API_KEY:
+        return
+
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        async with client.stream(
+            "POST",
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": messages,
+                "temperature": 0.3,
+                "stream": True,
+            },
+        ) as response:
+            if response.status_code != 200:
+                return
+
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data = line[6:]
+                    if data.strip() == "[DONE]":
+                        return
+                    try:
+                        parsed = json.loads(data)
+                        chunk = parsed["choices"][0]["delta"].get("content", "")
+                        if chunk:
+                            yield chunk
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+
+
 async def generate_chapter_stream(
     chapter_title: str,
     chapter_index: int,
@@ -473,39 +527,9 @@ async def generate_chapter_stream(
         )},
     ]
 
-    async with httpx.AsyncClient(timeout=300.0) as client:
-        async with client.stream(
-            "POST",
-            f"{DEEPSEEK_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": DEEPSEEK_MODEL,
-                "messages": messages,
-                "temperature": 0.3,
-                "stream": True,
-            },
-        ) as response:
-            if response.status_code != 200:
-                error_body = await response.aread()
-                yield f"data: {json.dumps({'error': f'API returned {response.status_code}'})}\n\n"
-                return
-
-            async for line in response.aiter_lines():
-                if line.startswith("data: "):
-                    data = line[6:]
-                    if data.strip() == "[DONE]":
-                        yield f"data: {json.dumps({'chunk': '', 'done': True})}\n\n"
-                        break
-                    try:
-                        parsed = json.loads(data)
-                        chunk = parsed["choices"][0]["delta"].get("content", "")
-                        if chunk:
-                            yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
-                    except (json.JSONDecodeError, KeyError):
-                        continue
+    async for chunk in _api_stream_chunks(messages):
+        yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
+    yield f"data: {json.dumps({'chunk': '', 'done': True})}\n\n"
 
 
 async def _generate_single_chapter_stream(
@@ -543,41 +567,14 @@ async def _generate_single_chapter_stream(
         f"对应招标要求：{leaf.get('source_requirement_id', '无')}"
     )
 
-    async with httpx.AsyncClient(timeout=300.0) as client:
-        async with client.stream(
-            "POST",
-            f"{DEEPSEEK_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": DEEPSEEK_MODEL,
-                "messages": [
-                    {"role": "system", "content": BID_CHAPTER_SYSTEM},
-                    {"role": "user", "content": f"【招标分析】\n{analysis_json}"},
-                    {"role": "user", "content": f"【企业信息】\n{company_text}"},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.3,
-                "stream": True,
-            },
-        ) as response:
-            if response.status_code != 200:
-                return
-
-            async for line in response.aiter_lines():
-                if line.startswith("data: "):
-                    data = line[6:]
-                    if data.strip() == "[DONE]":
-                        break
-                    try:
-                        parsed = json.loads(data)
-                        chunk = parsed["choices"][0]["delta"].get("content", "")
-                        if chunk:
-                            yield chunk
-                    except (json.JSONDecodeError, KeyError):
-                        continue
+    messages = [
+        {"role": "system", "content": BID_CHAPTER_SYSTEM},
+        {"role": "user", "content": f"【招标分析】\n{analysis_json}"},
+        {"role": "user", "content": f"【企业信息】\n{company_text}"},
+        {"role": "user", "content": user_prompt},
+    ]
+    async for chunk in _api_stream_chunks(messages):
+        yield chunk
 
 
 async def generate_all_chapters(
@@ -618,57 +615,50 @@ async def generate_all_chapters(
     # Process groups sequentially
     for group_key in sorted(groups.keys(), key=lambda k: [int(x) for x in k.split(".")]):
         group_leaves = groups[group_key]
-        semaphore = asyncio.Semaphore(max_concurrent)
+        queue: asyncio.Queue = asyncio.Queue()
 
-        async def generate_one(leaf: dict) -> dict:
-            nonlocal completed
+        async def produce(leaf: dict):
+            """Generate one leaf and push chunks/progress into the queue."""
             chapter_content = ""
-            async with semaphore:
-                try:
-                    async for chunk in _generate_single_chapter_stream(
-                        leaf=leaf,
-                        analysis_json=analysis_json,
-                        company_text=company_text,
-                        outline_json=outline_json,
-                        content_map=content_map,
-                        reference_text=reference_text,
-                    ):
-                        chapter_content += chunk
-                        yield f"data: {json.dumps({'chunk': chunk, 'node_id': leaf['id'], 'done': False})}\n\n"
-                except Exception as e:
-                    logger.exception(f"Failed to generate {leaf['full_title']}")
-                    chapter_content = f"【生成失败: {e}】"
+            try:
+                async for chunk in _generate_single_chapter_stream(
+                    leaf=leaf,
+                    analysis_json=analysis_json,
+                    company_text=company_text,
+                    outline_json=outline_json,
+                    content_map=content_map,
+                    reference_text=reference_text,
+                ):
+                    chapter_content += chunk
+                    await queue.put(("chunk", leaf["id"], chunk))
+            except Exception as e:
+                logger.exception(f"Failed to generate {leaf['full_title']}")
+                chapter_content = f"【生成失败: {e}】"
 
-                content_map[leaf["id"]] = chapter_content
-                completed += 1
-                yield f"data: {json.dumps({'progress': completed / total, 'completed': completed, 'total': total, 'node_id': leaf['id'], 'done': True})}\n\n"
+            content_map[leaf["id"]] = chapter_content
+            nonlocal completed
+            completed += 1
+            await queue.put(("done", leaf["id"], completed))
 
-        # Launch all leaves in this group concurrently
-        tasks = []
-        for leaf in group_leaves:
-            tasks.append(generate_one(leaf))
+        # Start concurrent producers for this group
+        tasks = [asyncio.create_task(produce(leaf)) for leaf in group_leaves]
+        remaining = len(tasks)
 
-        # Collect results as they complete
-        for coro in asyncio.as_completed(tasks):
-            async for item in await coro:
-                yield item
+        # Consume queue: yield chunks as they arrive, track completion
+        while remaining > 0:
+            msg = await queue.get()
+            if msg[0] == "chunk":
+                _, node_id, chunk = msg
+                yield f"data: {json.dumps({'chunk': chunk, 'node_id': node_id, 'done': False})}\n\n"
+            elif msg[0] == "done":
+                _, node_id, comp = msg
+                remaining -= 1
+                yield f"data: {json.dumps({'progress': comp / total, 'completed': comp, 'total': total, 'node_id': node_id, 'done': True})}\n\n"
+
+        # Ensure all tasks in this group have finished
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # All done
     yield f"data: {json.dumps({'progress': 1.0, 'completed': total, 'total': total, 'all_done': True})}\n\n"
 
 
-def strip_meta_commentary(text: str) -> str:
-    """Remove AI meta-commentary from the beginning of generated text."""
-    lines = text.strip().split("\n")
-    skip_patterns = [
-        "好的", "好的，", "下面", "我来", "让我", "根据", "为您",
-        "尊敬的", "首先", "现在", "开始", "为您撰写", "为你",
-    ]
-    while lines:
-        first = lines[0].strip()
-        if any(first.startswith(p) for p in skip_patterns):
-            if len(first) < 30 and not first.startswith("#"):
-                lines.pop(0)
-                continue
-        break
-    return "\n".join(lines).strip()
