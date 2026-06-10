@@ -3788,6 +3788,10 @@ async function regenerateBidOutline() {
 
 async function startBidGeneration() {
   if (_bidGenerating) return;
+  if (!_currentCompanyId) {
+    showToast('请先选择企业信息', 'error');
+    return;
+  }
   _bidGenerating = true;
 
   document.getElementById('bid-step-outline').style.display = 'none';

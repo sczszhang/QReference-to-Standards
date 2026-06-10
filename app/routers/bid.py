@@ -174,7 +174,7 @@ async def generate_bid_chapter(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info(company_id=req.company_id)
+    company_info_dict = get_company_info(company_id=req.company_id) if req.company_id else {}
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     previous_chapters = session.get("chapters", [])
@@ -221,7 +221,7 @@ async def generate_all_chapters_endpoint(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info(company_id=req.company_id)
+    company_info_dict = get_company_info(company_id=req.company_id) if req.company_id else {}
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     reference_text = session.get("reference_text", "")
