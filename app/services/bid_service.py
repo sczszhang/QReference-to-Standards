@@ -602,9 +602,10 @@ async def _generate_single_chapter_stream(
 
     Yields raw content chunks (not SSE formatted).
     """
+    outline_list = json.loads(outline_json) if isinstance(outline_json, str) else outline_json
     existing_ids = list(content_map.keys())
     existing_titles_lines = []
-    for lf in _flatten_leaf_nodes(json.loads(outline_json) if isinstance(outline_json, str) else outline_json):
+    for lf in _flatten_leaf_nodes(outline_list):
         if lf['id'] in existing_ids and content_map.get(lf['id']):
             existing_titles_lines.append(f"- {lf['full_title']}")
     existing_str = "\n".join(existing_titles_lines) if existing_titles_lines else "（尚无已生成章节）"
