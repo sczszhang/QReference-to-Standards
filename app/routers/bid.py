@@ -254,7 +254,6 @@ async def download_bid(
     from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
-    import io
 
     doc = Document()
 
@@ -301,8 +300,8 @@ async def download_bid(
             p.paragraph_format.first_line_indent = Pt(32)
             p.paragraph_format.line_spacing = Pt(28)
 
-    import io as python_io
-    buf = python_io.BytesIO()
+    import io
+    buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
 
@@ -634,7 +633,7 @@ async def delete_company_info(
 
 
 @router.put("/company-info/reorder")
-async def reorder_company_info(
+async def reorder_company_info_put(
     req: list[dict],
     user: dict = Depends(get_current_user),
 ):
