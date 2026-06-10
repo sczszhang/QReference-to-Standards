@@ -38,3 +38,23 @@ class TestSyncChapters:
     def test_sync_chapters_session_not_found(self):
         resp = client.post("/api/bid/nonexist/sync-chapters", json={"chapters": []})
         assert resp.status_code == 404
+
+
+class TestBidUploadLimits:
+    def test_single_file_too_large(self):
+        import io
+        large_file = ("tender.pdf", io.BytesIO(b"x" * (51 * 1024 * 1024)), "application/pdf")
+        resp = client.post(
+            "/api/bid/analyze",
+            files={"files": large_file}
+        )
+        assert resp.status_code == 413
+
+    def test_file_type_rejected(self):
+        import io
+        bad_file = ("tender.exe", io.BytesIO(b"exe content"), "application/x-msdownload")
+        resp = client.post(
+            "/api/bid/analyze",
+            files={"files": bad_file}
+        )
+        assert resp.status_code == 400

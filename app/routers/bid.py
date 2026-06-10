@@ -63,6 +63,30 @@ async def analyze_tender(
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传招标文件")
 
+    MAX_FILE_SIZE = 50 * 1024 * 1024      # 50MB
+    MAX_TOTAL_SIZE = 200 * 1024 * 1024    # 200MB
+    ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt"}
+
+    total_size = 0
+    for f in files:
+        content = await f.read()
+        total_size += len(content)
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{f.filename} 超过单文件 50MB 限制"
+            )
+        ext = Path(f.filename).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{f.filename} 格式不支持，请上传 PDF 或 Word 文档"
+            )
+        await f.seek(0)
+
+    if total_size > MAX_TOTAL_SIZE:
+        raise HTTPException(status_code=413, detail="总文件大小超过 200MB 限制")
+
     # ── Process tender (first file) ──
     tender_file = files[0]
     tender_path = config.UPLOAD_DIR / f"bid_{uuid.uuid4().hex}_{tender_file.filename}"
