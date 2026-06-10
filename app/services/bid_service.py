@@ -668,6 +668,7 @@ async def generate_all_chapters(
 
     completed = 0
     content_map = {}
+    semaphore = asyncio.Semaphore(max_concurrent)
 
     # Process groups sequentially
     for group_key in sorted(groups.keys(), key=lambda k: [int(x) for x in k.split(".")]):
@@ -676,26 +677,27 @@ async def generate_all_chapters(
 
         async def produce(leaf: dict):
             """Generate one leaf and push chunks/progress into the queue."""
-            chapter_content = ""
-            try:
-                async for chunk in _generate_single_chapter_stream(
-                    leaf=leaf,
-                    analysis_json=analysis_json,
-                    company_text=company_text,
-                    outline_json=outline_json,
-                    content_map=content_map,
-                    reference_text=reference_text,
-                ):
-                    chapter_content += chunk
-                    await queue.put(("chunk", leaf["id"], chunk))
-            except Exception as e:
-                logger.exception(f"Failed to generate {leaf['full_title']}")
-                chapter_content = f"【生成失败: {e}】"
+            async with semaphore:
+                chapter_content = ""
+                try:
+                    async for chunk in _generate_single_chapter_stream(
+                        leaf=leaf,
+                        analysis_json=analysis_json,
+                        company_text=company_text,
+                        outline_json=outline_json,
+                        content_map=content_map,
+                        reference_text=reference_text,
+                    ):
+                        chapter_content += chunk
+                        await queue.put(("chunk", leaf["id"], chunk))
+                except Exception as e:
+                    logger.exception("Failed to generate %s", leaf["full_title"])
+                    chapter_content = f"【生成失败: {e}】"
 
-            content_map[leaf["id"]] = chapter_content
-            nonlocal completed
-            completed += 1
-            await queue.put(("done", leaf["id"], completed))
+                content_map[leaf["id"]] = chapter_content
+                nonlocal completed
+                completed += 1
+                await queue.put(("done", leaf["id"], completed))
 
         # Start concurrent producers for this group
         tasks = [asyncio.create_task(produce(leaf)) for leaf in group_leaves]
