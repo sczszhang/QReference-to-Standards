@@ -287,7 +287,17 @@ async def generate_outline(analysis: dict) -> dict:
     for attempt in range(max_attempts):
         task_msg = "【任务】请根据上述信息生成三级标书提纲，每个节点需包含 title、description 和 source_requirement_id。返回 JSON 格式。"
         if attempt > 0:
-            task_msg += f"\n\n【前次输出的问题】\n{last_error}\n请修正后重新输出，确保每个节点都有 title 字段且结构正确。"
+            error_parts = []
+            if last_error:
+                error_parts.append(f"结构问题: {last_error}")
+            # Coverage check is now done inline above, but we can also reflect on it
+            task_msg += (
+                f"\n\n【前次输出的问题】\n{last_error}\n"
+                "请反思：1) 为什么这些评分项被遗漏？"
+                "2) 应该在哪个章节下补充？"
+                "3) 确保每个遗漏的评分项至少对应一个叶子节点。"
+                "修正后重新输出，确保每个节点都有 title 字段且结构正确。"
+            )
 
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
@@ -325,9 +335,20 @@ async def generate_outline(analysis: dict) -> dict:
                         continue
                     return {"outline": _fallback_outline_tree()}
 
-                # Validate
+                # Validate structure
                 validation = _validate_outline_tree(raw_outline)
                 if validation["valid"]:
+                    # Check requirement coverage
+                    coverage_gaps = _check_requirement_coverage(raw_outline, analysis)
+                    if not coverage_gaps:
+                        outline = _renumber_outline_tree(raw_outline)
+                        return {"outline": outline}
+                    last_error = f"以下评分项未被目录覆盖: {', '.join(coverage_gaps)}"
+                    logger.warning("Outline coverage failed (attempt %d/%d): %s",
+                                   attempt + 1, max_attempts, last_error)
+                    if attempt < max_attempts - 1:
+                        continue
+                    # Last attempt: return anyway with gaps
                     outline = _renumber_outline_tree(raw_outline)
                     return {"outline": outline}
 
