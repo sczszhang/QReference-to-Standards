@@ -3656,7 +3656,7 @@ function renderBidTree(nodes, level) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const hasChildren = node.children && node.children.length > 0;
-    html += `<div class="bid-tree-node level-${level}">`;
+    html += `<div class="bid-tree-node level-${level}" data-node-id="${escapeHtml(node.id || '')}">`;
     html += `<div class="bid-tree-header">`;
     if (hasChildren) {
       html += `<button class="bid-tree-toggle">▼</button>`;
@@ -3740,20 +3740,25 @@ function addBidTreeChild(parentPath) {
 
 function removeBidTreeNode(btn) {
   const node = btn.closest('.bid-tree-node');
-  // Simple approach: find and remove from _bidOutline via title matching (less ideal)
-  // Better: use data attributes
-  const input = node.querySelector('.bid-tree-title');
-  const path = input.getAttribute('data-tree-path');
-  const parts = path.split('-');
-  let current = _bidOutline;
-  for (let i = 0; i < parts.length - 2; i += 2) {
-    const idx = parseInt(parts[i + 1], 10);
-    current = current[idx]?.children || [];
+  const nodeId = node.getAttribute('data-node-id');
+  if (!nodeId) return;
+
+  function removeById(nodes, targetId) {
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].id === targetId) {
+        nodes.splice(i, 1);
+        return true;
+      }
+      if (nodes[i].children && nodes[i].children.length > 0) {
+        if (removeById(nodes[i].children, targetId)) return true;
+      }
+    }
+    return false;
   }
-  const idx = parseInt(parts[parts.length - 1], 10);
-  const parentArr = parts.length <= 2 ? _bidOutline : current;
-  parentArr.splice(idx, 1);
-  renderBidOutline();
+
+  if (removeById(_bidOutline, nodeId)) {
+    renderBidOutline();
+  }
 }
 
 // Keep old function names as aliases for existing onclick handlers
