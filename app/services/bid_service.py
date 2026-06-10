@@ -74,6 +74,42 @@ def _flatten_leaf_nodes(nodes: list, parent_title: str = "") -> list:
     return leaves
 
 
+def _serialize_outline_for_prompt(nodes: list, level: int = 0) -> str:
+    """将 outline 树序列化为缩进文本，用于 LLM prompt。"""
+    lines = []
+    for node in nodes:
+        prefix = "  " * level
+        lines.append(f"{prefix}{node.get('id', '')}. {node.get('title', '')}")
+        children = node.get("children", [])
+        if children:
+            lines.append(_serialize_outline_for_prompt(children, level + 1))
+    return "\n".join(lines)
+
+
+def _check_requirement_coverage(outline: list, analysis: dict) -> list[str]:
+    """验证每个评分标准和技术要求至少被一个叶子节点引用。
+
+    返回未被覆盖的 requirement id 列表。
+    """
+    covered_ids = set()
+    for leaf in _flatten_leaf_nodes(outline):
+        req_ids = leaf.get("source_requirement_id", "")
+        if req_ids:
+            for rid in req_ids.split(","):
+                covered_ids.add(rid.strip())
+
+    all_reqs = (
+        analysis.get("scoring_criteria", []) +
+        analysis.get("technical_requirements", [])
+    )
+    missing = []
+    for req in all_reqs:
+        req_id = req.get("id", "")
+        if req_id and req_id not in covered_ids:
+            missing.append(req_id)
+    return missing
+
+
 CATEGORY_LABELS = {
     "basic_info": "单位概况",
     "personnel": "人员信息",
@@ -251,7 +287,17 @@ async def generate_outline(analysis: dict) -> dict:
     for attempt in range(max_attempts):
         task_msg = "【任务】请根据上述信息生成三级标书提纲，每个节点需包含 title、description 和 source_requirement_id。返回 JSON 格式。"
         if attempt > 0:
-            task_msg += f"\n\n【前次输出的问题】\n{last_error}\n请修正后重新输出，确保每个节点都有 title 字段且结构正确。"
+            error_parts = []
+            if last_error:
+                error_parts.append(f"结构问题: {last_error}")
+            # Coverage check is now done inline above, but we can also reflect on it
+            task_msg += (
+                f"\n\n【前次输出的问题】\n{last_error}\n"
+                "请反思：1) 为什么这些评分项被遗漏？"
+                "2) 应该在哪个章节下补充？"
+                "3) 确保每个遗漏的评分项至少对应一个叶子节点。"
+                "修正后重新输出，确保每个节点都有 title 字段且结构正确。"
+            )
 
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
@@ -289,9 +335,20 @@ async def generate_outline(analysis: dict) -> dict:
                         continue
                     return {"outline": _fallback_outline_tree()}
 
-                # Validate
+                # Validate structure
                 validation = _validate_outline_tree(raw_outline)
                 if validation["valid"]:
+                    # Check requirement coverage
+                    coverage_gaps = _check_requirement_coverage(raw_outline, analysis)
+                    if not coverage_gaps:
+                        outline = _renumber_outline_tree(raw_outline)
+                        return {"outline": outline}
+                    last_error = f"以下评分项未被目录覆盖: {', '.join(coverage_gaps)}"
+                    logger.warning("Outline coverage failed (attempt %d/%d): %s",
+                                   attempt + 1, max_attempts, last_error)
+                    if attempt < max_attempts - 1:
+                        continue
+                    # Last attempt: return anyway with gaps
                     outline = _renumber_outline_tree(raw_outline)
                     return {"outline": outline}
 
@@ -463,6 +520,7 @@ async def _api_stream_chunks(messages: list) -> AsyncGenerator[str, None]:
             },
         ) as response:
             if response.status_code != 200:
+                yield f"data: {json.dumps({'error': f'API returned {response.status_code}'})}\n\n"
                 return
 
             async for line in response.aiter_lines():
@@ -485,7 +543,7 @@ async def generate_chapter_stream(
     total_chapters: int,
     analysis: dict,
     company_info_dict: dict,
-    outline: List[str],
+    outline: List[dict],
     previous_chapters: List[dict],
     reference_text: str = "",
 ) -> AsyncGenerator[str, None]:
@@ -506,7 +564,7 @@ async def generate_chapter_stream(
 
     prev_titles = [pc["title"] for pc in previous_chapters]
     prev_titles_str = "\n".join(f"- {t}" for t in prev_titles) if prev_titles else "（尚无已生成章节）"
-    outline_str = "\n".join(f"- {item}" for item in outline)
+    outline_str = _serialize_outline_for_prompt(outline)
 
     ref_section = ""
     if reference_text:
@@ -544,9 +602,10 @@ async def _generate_single_chapter_stream(
 
     Yields raw content chunks (not SSE formatted).
     """
+    outline_list = json.loads(outline_json) if isinstance(outline_json, str) else outline_json
     existing_ids = list(content_map.keys())
     existing_titles_lines = []
-    for lf in _flatten_leaf_nodes(json.loads(outline_json) if isinstance(outline_json, str) else outline_json):
+    for lf in _flatten_leaf_nodes(outline_list):
         if lf['id'] in existing_ids and content_map.get(lf['id']):
             existing_titles_lines.append(f"- {lf['full_title']}")
     existing_str = "\n".join(existing_titles_lines) if existing_titles_lines else "（尚无已生成章节）"
@@ -611,6 +670,7 @@ async def generate_all_chapters(
 
     completed = 0
     content_map = {}
+    semaphore = asyncio.Semaphore(max_concurrent)
 
     # Process groups sequentially
     for group_key in sorted(groups.keys(), key=lambda k: [int(x) for x in k.split(".")]):
@@ -619,26 +679,27 @@ async def generate_all_chapters(
 
         async def produce(leaf: dict):
             """Generate one leaf and push chunks/progress into the queue."""
-            chapter_content = ""
-            try:
-                async for chunk in _generate_single_chapter_stream(
-                    leaf=leaf,
-                    analysis_json=analysis_json,
-                    company_text=company_text,
-                    outline_json=outline_json,
-                    content_map=content_map,
-                    reference_text=reference_text,
-                ):
-                    chapter_content += chunk
-                    await queue.put(("chunk", leaf["id"], chunk))
-            except Exception as e:
-                logger.exception(f"Failed to generate {leaf['full_title']}")
-                chapter_content = f"【生成失败: {e}】"
+            async with semaphore:
+                chapter_content = ""
+                try:
+                    async for chunk in _generate_single_chapter_stream(
+                        leaf=leaf,
+                        analysis_json=analysis_json,
+                        company_text=company_text,
+                        outline_json=outline_json,
+                        content_map=content_map,
+                        reference_text=reference_text,
+                    ):
+                        chapter_content += chunk
+                        await queue.put(("chunk", leaf["id"], chunk))
+                except Exception as e:
+                    logger.exception("Failed to generate %s", leaf["full_title"])
+                    chapter_content = f"【生成失败: {e}】"
 
-            content_map[leaf["id"]] = chapter_content
-            nonlocal completed
-            completed += 1
-            await queue.put(("done", leaf["id"], completed))
+                content_map[leaf["id"]] = chapter_content
+                nonlocal completed
+                completed += 1
+                await queue.put(("done", leaf["id"], completed))
 
         # Start concurrent producers for this group
         tasks = [asyncio.create_task(produce(leaf)) for leaf in group_leaves]

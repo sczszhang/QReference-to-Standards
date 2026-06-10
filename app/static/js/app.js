@@ -2957,7 +2957,7 @@ function initChat() {
   if (draftView) draftView.style.display = 'none';
 
   // Show welcome message
-  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。\n\n我会逐步问你几个问题（文种、主题、用途等），然后帮你生成提纲和完整文稿。\n\n上方已设置默认字数为500字，你也可以按需调整风格和字数。');
+  appendMessage('assistant', '你好，我是你的公文写作助手。今天想写什么材料？简单描述一下就好。\n\n我会逐步问你几个问题（文种、主题、用途等），然后帮你生成提纲和完整文稿。');
 
   // Set initial textarea height now that it's visible
   autoResizeChatInput();
@@ -3065,15 +3065,6 @@ function showOutlineCard(outline) {
   if (!card || !itemsEl) return;
   itemsEl.innerHTML = '';
 
-  // Sync chat settings to outline card
-  const chatWc = document.getElementById('chat-word-count');
-  const cardWc = document.getElementById('wb-word-count');
-  if (chatWc && cardWc) cardWc.value = chatWc.value;
-
-  const chatStyle = document.getElementById('chat-style-preset');
-  const cardStyle = document.getElementById('wb-style-preset');
-  if (chatStyle && cardStyle) cardStyle.value = chatStyle.value;
-
   outline.forEach((item, i) => {
     const div = document.createElement('div');
     div.className = 'outline-item';
@@ -3116,12 +3107,6 @@ async function confirmOutline() {
     return;
   }
 
-  // Read word count and style preset
-  const wcInput = document.getElementById('wb-word-count');
-  const wordCount = wcInput ? parseInt(wcInput.value) || 500 : 500;
-  const spSelect = document.getElementById('wb-style-preset');
-  const stylePreset = spSelect ? spSelect.value : '';
-
   const outlineCard = document.getElementById('outline-card');
   if (outlineCard) outlineCard.style.display = 'none';
 
@@ -3148,10 +3133,8 @@ async function confirmOutline() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ session_id: wbCurrentSessionId, outline: outline, word_count: wordCount, style_preset: stylePreset }),
+      body: JSON.stringify({ session_id: wbCurrentSessionId, outline: outline }),
     });
-
-    wbWordCount = wordCount;
 
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
@@ -3189,21 +3172,19 @@ async function confirmOutline() {
       wbHasDraft = true;
       showToast('文稿已生成', 'success');
     } else {
-      await confirmOutlineFallback(outline, wordCount, stylePreset);
+      await confirmOutlineFallback(outline);
     }
   } catch (e) {
     if (reader) { try { reader.cancel(); } catch (_) { /* ignore */ } }
-    await confirmOutlineFallback(outline, wordCount, stylePreset);
+    await confirmOutlineFallback(outline);
   }
 }
 
-async function confirmOutlineFallback(outline, wordCount, stylePreset) {
+async function confirmOutlineFallback(outline) {
   try {
     const draftResp = await API.request('POST', `/api/writing/chat/${wbCurrentSessionId}/confirm-outline`, {
       session_id: wbCurrentSessionId,
       outline: outline,
-      word_count: wordCount,
-      style_preset: stylePreset,
     });
 
     const editor = document.getElementById('draft-editor');
@@ -3675,7 +3656,7 @@ function renderBidTree(nodes, level) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const hasChildren = node.children && node.children.length > 0;
-    html += `<div class="bid-tree-node level-${level}">`;
+    html += `<div class="bid-tree-node level-${level}" data-node-id="${escapeHtml(node.id || '')}">`;
     html += `<div class="bid-tree-header">`;
     if (hasChildren) {
       html += `<button class="bid-tree-toggle">▼</button>`;
@@ -3759,20 +3740,25 @@ function addBidTreeChild(parentPath) {
 
 function removeBidTreeNode(btn) {
   const node = btn.closest('.bid-tree-node');
-  // Simple approach: find and remove from _bidOutline via title matching (less ideal)
-  // Better: use data attributes
-  const input = node.querySelector('.bid-tree-title');
-  const path = input.getAttribute('data-tree-path');
-  const parts = path.split('-');
-  let current = _bidOutline;
-  for (let i = 0; i < parts.length - 2; i += 2) {
-    const idx = parseInt(parts[i + 1], 10);
-    current = current[idx]?.children || [];
+  const nodeId = node.getAttribute('data-node-id');
+  if (!nodeId) return;
+
+  function removeById(nodes, targetId) {
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].id === targetId) {
+        nodes.splice(i, 1);
+        return true;
+      }
+      if (nodes[i].children && nodes[i].children.length > 0) {
+        if (removeById(nodes[i].children, targetId)) return true;
+      }
+    }
+    return false;
   }
-  const idx = parseInt(parts[parts.length - 1], 10);
-  const parentArr = parts.length <= 2 ? _bidOutline : current;
-  parentArr.splice(idx, 1);
-  renderBidOutline();
+
+  if (removeById(_bidOutline, nodeId)) {
+    renderBidOutline();
+  }
 }
 
 // Keep old function names as aliases for existing onclick handlers
@@ -3802,6 +3788,10 @@ async function regenerateBidOutline() {
 
 async function startBidGeneration() {
   if (_bidGenerating) return;
+  if (!_currentCompanyId) {
+    showToast('请先选择企业信息', 'error');
+    return;
+  }
   _bidGenerating = true;
 
   document.getElementById('bid-step-outline').style.display = 'none';
@@ -4015,11 +4005,57 @@ async function generateBidSequential(progressContainer, editor, editorWrap) {
   _bidGenerating = false;
 }
 
+async function syncBidChapters() {
+  if (!_bidSessionId) return false;
+  const editor = document.getElementById('bid-editor');
+  if (!editor) return false;
+
+  const chapters = [];
+  const text = editor.innerText || editor.textContent || '';
+  const leaves = [];
+  function collectLeaves(nodes) {
+    for (const n of nodes) {
+      if (n.children && n.children.length > 0) {
+        collectLeaves(n.children);
+      } else {
+        leaves.push(n);
+      }
+    }
+  }
+  if (_bidOutline.length > 0 && typeof _bidOutline[0] === 'object') {
+    collectLeaves(_bidOutline);
+  }
+
+  if (leaves.length === 0) return false;
+
+  const lines = text.split('\n');
+  let currentIdx = 0;
+  for (let i = 0; i < leaves.length; i++) {
+    const leaf = leaves[i];
+    const nextTitle = i + 1 < leaves.length ? leaves[i + 1].title : null;
+    const chunkLines = [];
+    while (currentIdx < lines.length) {
+      const line = lines[currentIdx];
+      if (nextTitle && line.includes(nextTitle)) break;
+      chunkLines.push(line);
+      currentIdx++;
+    }
+    chapters.push({
+      title: leaf.full_title || leaf.title,
+      content: chunkLines.join('\n').trim()
+    });
+  }
+
+  await API.request('POST', `/api/bid/${_bidSessionId}/sync-chapters`, chapters);
+  return true;
+}
+
 async function exportBidWord() {
   if (!_bidSessionId) {
     showToast('没有可导出的标书', 'error');
     return;
   }
+  await syncBidChapters();
   window.location.href = `/api/bid/${_bidSessionId}/download`;
 }
 
@@ -4028,6 +4064,7 @@ async function exportBidMarkdown() {
     showToast('没有可导出的标书', 'error');
     return;
   }
+  await syncBidChapters();
   try {
     const data = await API.request('GET', `/api/bid/${_bidSessionId}/text`);
     if (!data.text) {

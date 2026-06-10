@@ -5,8 +5,10 @@ import re
 import shutil
 import uuid
 from pathlib import Path
+from typing import List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 
@@ -60,6 +62,30 @@ async def analyze_tender(
     First file is the tender, rest are historical reference bids."""
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传招标文件")
+
+    MAX_FILE_SIZE = 50 * 1024 * 1024      # 50MB
+    MAX_TOTAL_SIZE = 200 * 1024 * 1024    # 200MB
+    ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt"}
+
+    total_size = 0
+    for f in files:
+        content = await f.read()
+        total_size += len(content)
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{f.filename} 超过单文件 50MB 限制"
+            )
+        ext = Path(f.filename).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{f.filename} 格式不支持，请上传 PDF 或 Word 文档"
+            )
+        await f.seek(0)
+
+    if total_size > MAX_TOTAL_SIZE:
+        raise HTTPException(status_code=413, detail="总文件大小超过 200MB 限制")
 
     # ── Process tender (first file) ──
     tender_file = files[0]
@@ -148,7 +174,7 @@ async def generate_bid_chapter(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info(company_id=req.company_id)
+    company_info_dict = get_company_info(company_id=req.company_id) if req.company_id else {}
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     previous_chapters = session.get("chapters", [])
@@ -195,7 +221,7 @@ async def generate_all_chapters_endpoint(
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    company_info_dict = get_company_info(company_id=req.company_id)
+    company_info_dict = get_company_info(company_id=req.company_id) if req.company_id else {}
     outline = session.get("outline", [])
     analysis = session.get("analysis", {})
     reference_text = session.get("reference_text", "")
@@ -252,7 +278,6 @@ async def download_bid(
     from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
-    import io
 
     doc = Document()
 
@@ -299,8 +324,8 @@ async def download_bid(
             p.paragraph_format.first_line_indent = Pt(32)
             p.paragraph_format.line_spacing = Pt(28)
 
-    import io as python_io
-    buf = python_io.BytesIO()
+    import io
+    buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
 
@@ -333,6 +358,27 @@ async def get_bid_text(
         texts.append(f"# {ch['title']}\n\n{ch['content']}")
 
     return {"text": "\n\n".join(texts)}
+
+
+class ChapterSyncItem(BaseModel):
+    title: str
+    content: str
+
+
+@router.post("/{session_id}/sync-chapters")
+async def sync_chapters(
+    session_id: str,
+    req: List[ChapterSyncItem],
+    user: dict = Depends(get_current_user),
+):
+    """Sync edited chapter content from frontend to server session."""
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    chapters = [{"title": item.title, "content": item.content} for item in req]
+    session_manager.update_session(session_id, {"chapters": chapters})
+    return {"detail": "已同步"}
 
 
 # ── Companies CRUD Endpoints ──
@@ -611,7 +657,7 @@ async def delete_company_info(
 
 
 @router.put("/company-info/reorder")
-async def reorder_company_info(
+async def reorder_company_info_put(
     req: list[dict],
     user: dict = Depends(get_current_user),
 ):

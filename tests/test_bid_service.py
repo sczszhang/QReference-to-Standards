@@ -127,6 +127,72 @@ class TestFlattenLeaves:
         assert leaves[0]["source_requirement_id"] == "SC1"
 
 
+class TestSerializeOutlineForPrompt:
+    def test_simple_list(self):
+        from app.services.bid_service import _serialize_outline_for_prompt
+        nodes = [
+            {"id": "1", "title": "章1", "children": [
+                {"id": "1.1", "title": "节1.1", "children": []}
+            ]}
+        ]
+        result = _serialize_outline_for_prompt(nodes)
+        assert "1. 章1" in result
+        assert "  1.1 节1.1" in result
+
+    def test_three_levels(self):
+        from app.services.bid_service import _serialize_outline_for_prompt
+        nodes = [
+            {"id": "1", "title": "A", "children": [
+                {"id": "1.1", "title": "B", "children": [
+                    {"id": "1.1.1", "title": "C", "children": []}
+                ]}
+            ]}
+        ]
+        result = _serialize_outline_for_prompt(nodes)
+        lines = result.split("\n")
+        assert lines[0] == "1. A"
+        assert lines[1] == "  1.1 B"
+        assert lines[2] == "    1.1.1 C"
+
+    def test_empty(self):
+        from app.services.bid_service import _serialize_outline_for_prompt
+        assert _serialize_outline_for_prompt([]) == ""
+
+
+class TestCheckRequirementCoverage:
+    def test_full_coverage(self):
+        from app.services.bid_service import _check_requirement_coverage
+        outline = [
+            {"id": "1", "title": "A", "children": [
+                {"id": "1.1", "title": "A1", "source_requirement_id": "SC1,TR1", "children": []}
+            ]}
+        ]
+        analysis = {
+            "scoring_criteria": [{"id": "SC1", "text": "评分1"}],
+            "technical_requirements": [{"id": "TR1", "text": "技术1"}]
+        }
+        assert _check_requirement_coverage(outline, analysis) == []
+
+    def test_partial_coverage(self):
+        from app.services.bid_service import _check_requirement_coverage
+        outline = [
+            {"id": "1", "title": "A", "children": [
+                {"id": "1.1", "title": "A1", "source_requirement_id": "SC1", "children": []}
+            ]}
+        ]
+        analysis = {
+            "scoring_criteria": [{"id": "SC1", "text": "评分1"}],
+            "technical_requirements": [{"id": "TR1", "text": "技术1"}]
+        }
+        gaps = _check_requirement_coverage(outline, analysis)
+        assert "TR1" in gaps
+        assert "SC1" not in gaps
+
+    def test_empty_outline(self):
+        from app.services.bid_service import _check_requirement_coverage
+        assert _check_requirement_coverage([], {"scoring_criteria": [{"id": "SC1"}]}) == ["SC1"]
+
+
 class TestOutlineValidation:
     def test_valid_tree(self):
         from app.services.bid_service import _validate_outline_tree
@@ -169,3 +235,23 @@ class TestOutlineValidation:
         raw = "Here is the JSON:\n\n```\n{\"outline\": []}\n```"
         result = _repair_outline_json(raw)
         assert '{"outline": []}' in result
+
+
+class TestAnalyzeBidDocument:
+    def test_fallback_when_no_api_key(self, monkeypatch):
+        import asyncio
+        monkeypatch.setattr("app.services.bid_service.DEEPSEEK_API_KEY", "")
+        from app.services.bid_service import analyze_bid_document
+        result = asyncio.run(analyze_bid_document("test tender text"))
+        assert result["project_name"] == ""
+        assert result["scoring_criteria"] == []
+
+
+class TestGenerateOutlineSelfRepair:
+    def test_fallback_on_all_attempts_failed(self, monkeypatch):
+        import asyncio
+        monkeypatch.setattr("app.services.bid_service.DEEPSEEK_API_KEY", "")
+        from app.services.bid_service import generate_outline
+        result = asyncio.run(generate_outline({}))
+        assert len(result["outline"]) >= 6
+        assert all("title" in n for n in result["outline"])
