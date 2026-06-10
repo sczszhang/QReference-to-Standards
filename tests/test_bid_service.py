@@ -159,6 +159,40 @@ class TestSerializeOutlineForPrompt:
         assert _serialize_outline_for_prompt([]) == ""
 
 
+class TestCheckRequirementCoverage:
+    def test_full_coverage(self):
+        from app.services.bid_service import _check_requirement_coverage
+        outline = [
+            {"id": "1", "title": "A", "children": [
+                {"id": "1.1", "title": "A1", "source_requirement_id": "SC1,TR1", "children": []}
+            ]}
+        ]
+        analysis = {
+            "scoring_criteria": [{"id": "SC1", "text": "评分1"}],
+            "technical_requirements": [{"id": "TR1", "text": "技术1"}]
+        }
+        assert _check_requirement_coverage(outline, analysis) == []
+
+    def test_partial_coverage(self):
+        from app.services.bid_service import _check_requirement_coverage
+        outline = [
+            {"id": "1", "title": "A", "children": [
+                {"id": "1.1", "title": "A1", "source_requirement_id": "SC1", "children": []}
+            ]}
+        ]
+        analysis = {
+            "scoring_criteria": [{"id": "SC1", "text": "评分1"}],
+            "technical_requirements": [{"id": "TR1", "text": "技术1"}]
+        }
+        gaps = _check_requirement_coverage(outline, analysis)
+        assert "TR1" in gaps
+        assert "SC1" not in gaps
+
+    def test_empty_outline(self):
+        from app.services.bid_service import _check_requirement_coverage
+        assert _check_requirement_coverage([], {"scoring_criteria": [{"id": "SC1"}]}) == ["SC1"]
+
+
 class TestOutlineValidation:
     def test_valid_tree(self):
         from app.services.bid_service import _validate_outline_tree

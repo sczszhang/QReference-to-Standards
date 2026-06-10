@@ -86,6 +86,30 @@ def _serialize_outline_for_prompt(nodes: list, level: int = 0) -> str:
     return "\n".join(lines)
 
 
+def _check_requirement_coverage(outline: list, analysis: dict) -> list[str]:
+    """验证每个评分标准和技术要求至少被一个叶子节点引用。
+
+    返回未被覆盖的 requirement id 列表。
+    """
+    covered_ids = set()
+    for leaf in _flatten_leaf_nodes(outline):
+        req_ids = leaf.get("source_requirement_id", "")
+        if req_ids:
+            for rid in req_ids.split(","):
+                covered_ids.add(rid.strip())
+
+    all_reqs = (
+        analysis.get("scoring_criteria", []) +
+        analysis.get("technical_requirements", [])
+    )
+    missing = []
+    for req in all_reqs:
+        req_id = req.get("id", "")
+        if req_id and req_id not in covered_ids:
+            missing.append(req_id)
+    return missing
+
+
 CATEGORY_LABELS = {
     "basic_info": "单位概况",
     "personnel": "人员信息",
