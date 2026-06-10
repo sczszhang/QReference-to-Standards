@@ -520,6 +520,7 @@ async def _api_stream_chunks(messages: list) -> AsyncGenerator[str, None]:
             },
         ) as response:
             if response.status_code != 200:
+                yield f"data: {json.dumps({'error': f'API returned {response.status_code}'})}\n\n"
                 return
 
             async for line in response.aiter_lines():
