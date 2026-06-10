@@ -235,3 +235,23 @@ class TestOutlineValidation:
         raw = "Here is the JSON:\n\n```\n{\"outline\": []}\n```"
         result = _repair_outline_json(raw)
         assert '{"outline": []}' in result
+
+
+class TestAnalyzeBidDocument:
+    def test_fallback_when_no_api_key(self, monkeypatch):
+        import asyncio
+        monkeypatch.setattr("app.services.bid_service.DEEPSEEK_API_KEY", "")
+        from app.services.bid_service import analyze_bid_document
+        result = asyncio.run(analyze_bid_document("test tender text"))
+        assert result["project_name"] == ""
+        assert result["scoring_criteria"] == []
+
+
+class TestGenerateOutlineSelfRepair:
+    def test_fallback_on_all_attempts_failed(self, monkeypatch):
+        import asyncio
+        monkeypatch.setattr("app.services.bid_service.DEEPSEEK_API_KEY", "")
+        from app.services.bid_service import generate_outline
+        result = asyncio.run(generate_outline({}))
+        assert len(result["outline"]) >= 6
+        assert all("title" in n for n in result["outline"])
